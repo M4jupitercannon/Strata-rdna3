@@ -11,7 +11,9 @@ decode-first allowance and run subsequent prompt pieces on a reader
 thread while the serving thread advances the active slots. For an
 earlier start, `STRATA_HIP_OVERLAP=early` ends the adaptive lead after
 its probe when the projected budget exceeds two seconds. Unset the
-variable to retain sequential scheduling.
+variable to retain sequential scheduling. A third mode,
+`STRATA_HIP_OVERLAP=sized`, uses the interactive chunk size in the
+adaptive lead's estimate of how much work the next interleave can cover.
 
 The main session uses its existing nonblocking prompt stream. The
 verifier uses a different nonblocking stream and separate slot state.

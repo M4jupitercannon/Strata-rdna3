@@ -52,6 +52,9 @@ int main() {
     CHECK(pace.budget(65536, 16384, 0.5, 500, 500, 150) == 150);  // stalled
     CHECK(pace.budget(65536, 16384, 0.5, 500, 0, 150) == 150);  // done
     CHECK(pace.budget(65536, 16384, 0.5, 500, 480, 200) == 4000);  // hits cap
+    // The next piece can cover less decode work than the allocated buffer.
+    CHECK(pace.budget(65536, 4096, 0.5, 500, 450, 350) >
+          pace.budget(65536, 16384, 0.5, 500, 450, 350));
     // At the boundary, finish before the read even when only the last window remains.
     CHECK(pace.budget(65536, 16384, 0.5, 500, 450, 200) == 2000);
     CHECK(pace.budget(65536, 16384, 0.5, 500, 5, 1980) == 2000);

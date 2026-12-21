@@ -20820,6 +20820,7 @@ int main(int argc, char** argv) {
                 bool full_stride = false;
                 bool overlap = false;
                 bool early_read = false;
+                bool sized_lead = false;
 #if defined(STRATA_USE_HIP) && __has_include("strata/core/geometry_selected.hpp") && !defined(_WIN32)
                 // The prompt uses main_stream and the main session. The verifier
                 // has its own nonblocking stream and the slots' private sessions.
@@ -20828,6 +20829,7 @@ int main(int argc, char** argv) {
                 static const int hip_overlap = [] {
                     const char* v = std::getenv("STRATA_HIP_OVERLAP");
                     if (!v) return 0;
+                    if (!std::strcmp(v, "sized")) return 3;
                     return !std::strcmp(v, "early") ? 2 : !std::strcmp(v, "1") ? 1 : 0;
                 }();
                 if (hip_overlap && interactive && batch_on() && decode_share > 0) {
@@ -20839,6 +20841,7 @@ int main(int argc, char** argv) {
                     overlap = independent && main_stream && ver.stream() && main_stream != ver.stream() &&
                               ver.ar_live() && sp.reserve_uploads(C);
                     early_read = overlap && hip_overlap == 2;
+                    sized_lead = overlap && hip_overlap == 3;
                     if (!overlap)
                         std::fprintf(stderr, "strata hip overlap: serial fallback (resident=%d, independent=%d, slot drafts=%d, async=%d, pcie=%.3f)\n",
                                      (int) ver.ar_live(), (int) independent, (int) batch_df2, (int) !!ajob, (double) o.pcie_frac);
@@ -20869,7 +20872,11 @@ int main(int argc, char** argv) {
                         const int64_t initial = remaining();
                         double elapsed = 0, budget = 0;
                         while (ready()) {
-                            const double target = decode_pace.budget(b0 - a0, piece, decode_share,
+                            // When sharing the card the next piece is the interactive
+                            // cap, not the full prefill allocation. Avoid lending the
+                            // reader more time than this smaller piece can cover.
+                            const int64_t next_rows = sized_lead ? interactive_chunk : piece;
+                            const double target = decode_pace.budget(b0 - a0, next_rows, decode_share,
                                                                       initial, remaining(), elapsed);
                             if (early_read && elapsed >= 125.0 && target > 2000.0) break;
                             if (elapsed >= target) break;
