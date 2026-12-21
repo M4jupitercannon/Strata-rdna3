@@ -16,6 +16,28 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
 int main() {
+    // A zero budget, a short read or an idle card must not trigger a window.
+    int t = 0;
+    auto clock_ms = [&] { return t; };
+    auto active = [] { return true; };
+    auto idle = [] { return false; };
+    auto advance = [&] { t += 30; return true; };
+    strata::program::DecodeFirst lead{0};
+    CHECK(lead.before_read(4096, active, advance, clock_ms));
+    lead.milliseconds = 100;
+    CHECK(lead.before_read(4095, active, advance, clock_ms));
+    CHECK(lead.before_read(4096, idle, advance, clock_ms));
+    CHECK(t == 0);
+    CHECK(lead.before_read(4096, active, advance, clock_ms));
+    CHECK(t == 120);  // finish the window crossing the deadline
+    CHECK(lead.before_read(8192, active, advance, clock_ms));
+    CHECK(t == 120);  // no second allowance for another segment
+    lead.milliseconds = 1000;
+    CHECK(lead.before_read(8192, [&] { return t < 150; }, advance, clock_ms));
+    CHECK(t == 150);
+    lead.milliseconds = 1000;
+    CHECK(!lead.before_read(8192, active, [] { return false; }, clock_ms));
+
     // no --batch, or the pipelined groups: one run
     CHECK(batch_read_piece(false, false, false, false, 2048, 8) == 0);
     CHECK(batch_read_piece(true, true, true, false, 2048, 8) == 0);

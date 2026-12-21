@@ -10,6 +10,23 @@
 
 namespace strata::program {
 
+// A single-card admission can delay its first large read once. Spend the budget in
+// whole decode windows so we never leave a partially committed slot behind.
+struct DecodeFirst {
+    int milliseconds;
+
+    template<class Ready, class Step, class Now>
+    bool before_read(int64_t tokens, Ready ready, Step step, Now now) {
+        if (milliseconds <= 0 || tokens < 4096 || !ready()) return true;
+        const auto deadline = now() + milliseconds;
+        milliseconds = 0;
+        do {
+            if (!step()) return false;
+        } while (now() < deadline && ready());
+        return true;
+    }
+};
+
 /// Tokens of the next piece of a --batch prompt read, or 0 for "the whole rest in one run".
 ///   beside_slots: some slot is decoding (its windows run between the pieces)
 ///   layer_split / piped: the read goes through a layer split's stages / the pipelined groups

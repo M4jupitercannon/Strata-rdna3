@@ -20014,6 +20014,18 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_BATCH_DECODE_SHARE");
                 return v != nullptr ? std::max(0.0, std::atof(v)) : 0.5;
             }();
+            static const int decode_first_ms = [] {
+                const char* value = std::getenv("STRATA_DECODE_FIRST_MS");
+                if (!value) return 0;
+                int ms = 0;
+                const auto parsed = std::from_chars(value, value + std::strlen(value), ms);
+                if (parsed.ec != std::errc{} || *parsed.ptr || ms < 0 || ms > 4000) {
+                    std::fprintf(stderr, "strata: ignoring invalid STRATA_DECODE_FIRST_MS (expected 0..4000)\n");
+                    return 0;
+                }
+                return ms;
+            }();
+            strata::program::DecodeFirst lead{decode_first_ms};
             bool batch_fatal = false;
             int64_t il_parts = 0;   // the slots' windows run between this prompt's chunks
             double il_ms = 0;
@@ -20787,6 +20799,27 @@ int main(int argc, char** argv) {
                 }
                 int64_t piece = piece_now();
                 if (piece <= 0) return run(a0, b0);
+                if (lead.milliseconds && stages.empty() && !tp_on && !piped) {
+                    auto now_ms = [] {
+                        return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
+                    };
+                    const double start_ms = now_ms();
+                    auto ready = [&] { return !stop_req.load() && batch_on(); };
+                    auto step = [&] {
+                        in_prompt_read = true;
+                        const bool ok = batch_step();
+                        in_prompt_read = false;
+                        return ok;
+                    };
+                    if (!lead.before_read(b0 - a0, ready, step, now_ms)) {
+                        batch_fatal = true;
+                        e = "decode-first batch step failed";
+                        return false;
+                    }
+                    if (!lead.milliseconds)
+                        std::fprintf(stderr, "strata batch: decode first %.1f ms (budget %d ms)\n",
+                                     now_ms() - start_ms, decode_first_ms);
+                }
                 for (int64_t q = a0; q < b0;) {
                     const int64_t r = std::min(b0, q + piece);
                     const auto tq = Clock::now();
