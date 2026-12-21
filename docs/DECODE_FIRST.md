@@ -59,9 +59,19 @@ chunking alone leave `STRATA_DECODE_FIRST_MS` unset. Check the tradeoff
 between prompt throughput and reply stalls for your own workload. Smaller
 pieces can change numerical output and increase the cost of long reads.
 
+Set `STRATA_INTERACTIVE_TAIL=1` alongside adaptive decode and the chunk cap
+to restore normal read strides when the remaining decode looks expensive.
+After measuring at least 125 ms of decode progress, this option estimates
+the time to the slot's output limit. If that exceeds 1.5 times the sum of
+the initial allowance ceiling and the next regular decode interval, the
+read uses full strides again. The initial opportunity to yield remains.
+This favors read throughput over the worst gap between streamed tokens.
+An output limit is an upper bound, so an early stop can make this estimate
+too conservative. The option is disabled by default.
+
 This can reduce pauses in streamed replies at the cost of delaying the
 long prompt. It cannot interrupt a chunk already running. The existing
-between-chunk decode share and multi-GPU scheduling are unchanged.
+multi-GPU scheduling is unchanged.
 For fixed mode look for `strata batch: decode first` to check actual
 time spent. Compare both requests' first-token and completion times under
 the same arrival pattern before choosing a budget.

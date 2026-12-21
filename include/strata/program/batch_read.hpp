@@ -45,6 +45,13 @@ struct DecodePace {
         return ms_per_token > 0 ? std::min(4000.0, 0.5 * tokens * ms_per_token) : 125.0;
     }
 
+    bool long_tail(int64_t tokens, int64_t piece, double share, int64_t initial,
+                   int64_t left, double spent) const {
+        if (ms_per_token <= 0 || tokens <= piece || spent < 125 || left <= 0 || left >= initial) return false;
+        const double estimate = spent * left / (initial - left);
+        return estimate > 1.5 * (ceiling(tokens) + piece * ms_per_token * share);
+    }
+
     // Re-evaluate at window boundaries using the observed decode rate.
     double budget(int64_t tokens, int64_t piece, double share, int64_t initial,
                   int64_t remaining, double elapsed) const {

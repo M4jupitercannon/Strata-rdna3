@@ -20817,6 +20817,7 @@ int main(int argc, char** argv) {
                                          !tp_on && !piped && !planned && req_imgs.empty() &&
                                          interactive_chunk < piece && piece % 256 == 0;
                 double finish_ms = 0;
+                bool full_stride = false;
                 if (lead.milliseconds && stages.empty() && !tp_on && !piped) {
                     auto now_ms = [] {
                         return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
@@ -20853,8 +20854,14 @@ int main(int argc, char** argv) {
                             }
                             elapsed = now_ms() - start_ms;
                         }
-                        if (interactive && decode_share > 0)
+                        if (interactive && decode_share > 0) {
                             finish_ms = strata::program::finish_slice_ms(initial, remaining(), elapsed);
+                            const char* tail = std::getenv("STRATA_INTERACTIVE_TAIL");
+                            full_stride = tail && !std::strcmp(tail, "1") &&
+                                decode_pace.long_tail(b0 - a0, piece, decode_share, initial, remaining(), elapsed);
+                            if (full_stride)
+                                std::fprintf(stderr, "strata batch: long decode tail, restoring full prefill stride\n");
+                        }
                         std::fprintf(stderr, "strata batch: adaptive decode %.1f ms (budget %.1f ms, cap %.1f ms, "
                                              "%lld tokens left of %lld)\n", elapsed, budget, decode_pace.ceiling(b0 - a0),
                                      (long long) remaining(), (long long) initial);
@@ -20868,7 +20875,7 @@ int main(int argc, char** argv) {
                                      now_ms() - start_ms, decode_first_ms);
                 }
                 for (int64_t q = a0; q < b0;) {
-                    const int64_t stride = interactive
+                    const int64_t stride = interactive && !full_stride
                         ? strata::program::interactive_piece(piece, interactive_chunk, b0 - q, first_piece, batch_on())
                         : piece;
                     if (interactive && first_piece && b0 - a0 == req_chunk_len)

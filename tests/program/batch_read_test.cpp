@@ -37,6 +37,11 @@ int main() {
     pace.observe(16384, 2048);
     CHECK(pace.ceiling(4096) == 256);
     CHECK(pace.ceiling(65536) == 4000);
+    CHECK(pace.long_tail(60000, 16384, 0.5, 1000, 988, 125));
+    CHECK(!pace.long_tail(60000, 16384, 0.5, 500, 488, 125));
+    CHECK(!pace.long_tail(60000, 16384, 0.5, 500, 500, 125));
+    CHECK(!pace.long_tail(60000, 16384, 0.5, 500, 89, 4000));
+    CHECK(!pace.long_tail(8192, 16384, 0.5, 1000, 988, 125));
     CHECK(pace.budget(65536, 16384, 0.5, 500, 500, 0) == 125);
     CHECK(pace.budget(65536, 16384, 0.5, 500, 500, 150) == 150);  // stalled
     CHECK(pace.budget(65536, 16384, 0.5, 500, 0, 150) == 150);  // done
