@@ -10,6 +10,40 @@
 
 namespace strata::program {
 
+// One observation per full prefill chunk. Keep this on the engine thread:
+// a yielded read resumes in a new admission, but on the same card.
+struct DecodePace {
+    double ms_per_token = 0;
+
+    void observe(int64_t tokens, double ms) {
+        if (tokens <= 0 || ms <= 0) return;
+        const double sample = ms / tokens;
+        ms_per_token = ms_per_token > 0 ? 0.75 * ms_per_token + 0.25 * sample : sample;
+    }
+
+    // Bound the up-front delay to half the predicted prefill time. On a cold
+    // engine a short probe is enough: learn the chunk cost before lending more.
+    double ceiling(int64_t tokens) const {
+        return ms_per_token > 0 ? std::min(4000.0, 0.5 * tokens * ms_per_token) : 125.0;
+    }
+
+    // Re-evaluate at window boundaries. Leave work for the first normal
+    // interleave, with a margin for variation in speculative acceptance.
+    double budget(int64_t tokens, int64_t piece, double share, int64_t initial,
+                  int64_t remaining, double elapsed) const {
+        const double limit = ceiling(tokens);
+        if (remaining <= 0 || elapsed >= limit) return elapsed;
+        if (elapsed < 125) return std::min(limit, 125.0);
+        if (remaining >= initial) return elapsed;
+        const double tail = elapsed * remaining / (initial - remaining);
+        const double next = tokens > piece ? piece * ms_per_token * share : 0.0;
+        // A reply that cannot plausibly finish through the next interleave
+        // should progress on the normal schedule, not hold the reader up.
+        if (elapsed + tail > 1.5 * (limit + next)) return elapsed;
+        return std::min(limit, elapsed + std::max(0.0, tail - 0.75 * next));
+    }
+};
+
 // A single-card admission can delay its first large read once. Spend the budget in
 // whole decode windows so we never leave a partially committed slot behind.
 struct DecodeFirst {

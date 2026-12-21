@@ -16,6 +16,26 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
 int main() {
+    strata::program::DecodePace pace;
+    CHECK(pace.ceiling(65536) == 125);  // no observations yet
+    pace.observe(0, 100);
+    pace.observe(16384, 0);
+    CHECK(pace.ms_per_token == 0);
+    pace.observe(16384, 2048);
+    CHECK(pace.ceiling(4096) == 256);
+    CHECK(pace.ceiling(65536) == 4000);
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 500, 0) == 125);
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 500, 150) == 150);  // stalled
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 0, 150) == 150);  // done
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 480, 200) == 4000);  // hits cap
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 450, 200) == 1232);  // 2000 - 768
+    CHECK(pace.budget(65536, 16384, 0, 500, 450, 200) == 2000);  // no interleave
+    CHECK(pace.budget(16384, 16384, 0.5, 100, 50, 200) == 400);  // single piece
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 495, 200) == 200);  // long reply
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 400, 4010) == 4010);  // no more steps
+    pace.observe(16384, 4096);
+    CHECK(pace.ceiling(4096) == 320);  // moving average
+
     // A zero budget, a short read or an idle card must not trigger a window.
     int t = 0;
     auto clock_ms = [&] { return t; };
