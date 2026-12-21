@@ -10,6 +10,24 @@
 
 namespace strata::program {
 
+// Keep a short first scheduling interval for a new long prompt. After that,
+// spend the whole buffer unless a reply is actually streaming. The caller
+// retains the original allocation and the alignment of interior boundaries.
+inline int64_t interactive_piece(int64_t full, int64_t cap, int64_t remaining,
+                                 bool first, bool streaming) {
+    if (!cap || cap >= full || (!streaming && (!first || remaining <= full)))
+        return full;
+    return cap;
+}
+
+// A nearly finished stream can otherwise incur several small prefill stalls
+// even after receiving most of its decode allowance. Estimate one last slice.
+inline double finish_slice_ms(int64_t initial, int64_t left, double spent) {
+    if (left <= 0 || left >= initial || spent < 125.0) return 0.0;
+    const double tail = spent * left / (initial - left);
+    return tail <= 1500.0 ? std::min(1600.0, tail * 1.15) : 0.0;
+}
+
 // One observation per full prefill chunk. Keep this on the engine thread:
 // a yielded read resumes in a new admission, but on the same card.
 struct DecodePace {

@@ -37,6 +37,28 @@ The `strata batch: adaptive decode` log reports elapsed time, the most
 recent target used to start a window, the per-read cap and remaining
 tokens. A changed estimate may cause a stop before the previous target.
 
+## Interactive prefill (experimental)
+
+Set `STRATA_INTERACTIVE_CHUNK` to a multiple of 256 between 1024 and
+16384 tokens. Zero or unset preserves the existing scheduling intervals.
+Choose a value below the engine's allocated prefill chunk. The option
+applies to unplanned single-GPU text reads in batch mode.
+
+For a prompt longer than the allocated chunk, the first piece is capped
+so an arriving request can be admitted at an earlier boundary. While any
+slot is decoding, subsequent pieces use the cap too. Otherwise the next
+piece can use the full buffer. This changes read boundaries, not the
+buffer allocation. A request arriving during a full-size piece still
+waits for the next boundary.
+
+With adaptive decode first and a positive decode share, a partially
+finished reply whose estimated remaining time is at most 1500 ms can
+receive up to 1600 ms at the first interleave after the lead. This avoids
+turning one pause into multiple pauses just before completion. To test
+chunking alone leave `STRATA_DECODE_FIRST_MS` unset. Check the tradeoff
+between prompt throughput and reply stalls for your own workload. Smaller
+pieces can change numerical output and increase the cost of long reads.
+
 This can reduce pauses in streamed replies at the cost of delaying the
 long prompt. It cannot interrupt a chunk already running. The existing
 between-chunk decode share and multi-GPU scheduling are unchanged.
