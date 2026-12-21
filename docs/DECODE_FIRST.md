@@ -25,8 +25,10 @@ The first 125 ms (or less if capped) sample the rate of progress of the
 batch. Each subsequent window uses the largest remaining slot allowance
 and the progress since the probe started to estimate time to completion.
 The estimate respects thinking holds and output limits. It cannot predict
-early stops. If completion looks feasible, the scheduler reserves 75% of
-the next regular decode interval for finishing the reply after prefill.
+early stops. If total projected decode time, including the probe, fits in
+one regular decode interval or half of the cap, the scheduler aims to
+finish the reply before prefill. The cap still applies. Longer replies
+reserve 75% of the next regular decode interval for finishing after prefill.
 It reserves nothing for a single-piece read. If progress stalls, or the
 estimate exceeds 1.5 times the combined cap and next interval, prefill
 resumes immediately. These heuristics change the initial allowance only.

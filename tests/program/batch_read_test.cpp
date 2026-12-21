@@ -28,7 +28,16 @@ int main() {
     CHECK(pace.budget(65536, 16384, 0.5, 500, 500, 150) == 150);  // stalled
     CHECK(pace.budget(65536, 16384, 0.5, 500, 0, 150) == 150);  // done
     CHECK(pace.budget(65536, 16384, 0.5, 500, 480, 200) == 4000);  // hits cap
-    CHECK(pace.budget(65536, 16384, 0.5, 500, 450, 200) == 1232);  // 2000 - 768
+    // At the boundary, finish before the read even when only the last window remains.
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 450, 200) == 2000);
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 5, 1980) == 2000);
+    // A smaller read can fit a reply through one regular decode interval.
+    CHECK(pace.budget(24576, 16384, 0.5, 100, 80, 200) == 1000);
+    CHECK(pace.budget(24576, 16384, 0.5, 100, 84, 200) == 482);  // 1250 - 768
+    // A long reply with a short tail should still leave time for prefill.
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 100, 2400) == 2400);
+    CHECK(pace.budget(65536, 16384, 0.5, 500, 475, 200) == 3232);
+    CHECK(pace.budget(24576, 16384, 1.0, 100, 90, 200) == 1536);  // cap wins
     CHECK(pace.budget(65536, 16384, 0, 500, 450, 200) == 2000);  // no interleave
     CHECK(pace.budget(16384, 16384, 0.5, 100, 50, 200) == 400);  // single piece
     CHECK(pace.budget(65536, 16384, 0.5, 500, 495, 200) == 200);  // long reply

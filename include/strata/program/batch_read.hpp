@@ -27,8 +27,7 @@ struct DecodePace {
         return ms_per_token > 0 ? std::min(4000.0, 0.5 * tokens * ms_per_token) : 125.0;
     }
 
-    // Re-evaluate at window boundaries. Leave work for the first normal
-    // interleave, with a margin for variation in speculative acceptance.
+    // Re-evaluate at window boundaries using the observed decode rate.
     double budget(int64_t tokens, int64_t piece, double share, int64_t initial,
                   int64_t remaining, double elapsed) const {
         const double limit = ceiling(tokens);
@@ -37,9 +36,13 @@ struct DecodePace {
         if (remaining >= initial) return elapsed;
         const double tail = elapsed * remaining / (initial - remaining);
         const double next = tokens > piece ? piece * ms_per_token * share : 0.0;
+        // A short reply can avoid an entire prefill chunk. Test total time,
+        // not just the tail, so longer streams still yield as they progress.
+        const double total = elapsed + tail;
+        if (total <= std::max(next, 0.5 * limit)) return std::min(limit, total);
         // A reply that cannot plausibly finish through the next interleave
         // should progress on the normal schedule, not hold the reader up.
-        if (elapsed + tail > 1.5 * (limit + next)) return elapsed;
+        if (total > 1.5 * (limit + next)) return elapsed;
         return std::min(limit, elapsed + std::max(0.0, tail - 0.75 * next));
     }
 };
