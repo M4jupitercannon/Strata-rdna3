@@ -16,6 +16,12 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
 int main() {
+    using strata::program::uncovered_decode_ms;
+    CHECK(uncovered_decode_ms(0.5, 600, 0, 0) == 300);
+    CHECK(uncovered_decode_ms(0.5, 600, 0, 210) == 90);
+    CHECK(uncovered_decode_ms(0.5, 600, 0, 650) == 0);
+    CHECK(uncovered_decode_ms(0.5, 600, 950, 350) == 600);
+    CHECK(uncovered_decode_ms(0, 600, 0, 0) == 0);
     using strata::program::interactive_piece;
     using strata::program::finish_slice_ms;
     CHECK(interactive_piece(16384, 0, 65536, true, true) == 16384);

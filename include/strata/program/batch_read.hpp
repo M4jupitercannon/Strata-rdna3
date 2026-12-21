@@ -10,6 +10,12 @@
 
 namespace strata::program {
 
+// Decode while a prefill piece is in flight. Credit that time against
+// (rather than adding it to) the next interleave.
+inline double uncovered_decode_ms(double share, double read_ms, double finish_ms, double concurrent_ms) {
+    return std::max(0.0, std::max(finish_ms, share * read_ms) - concurrent_ms);
+}
+
 // Keep a short first scheduling interval for a new long prompt. After that,
 // spend the whole buffer unless a reply is actually streaming. The caller
 // retains the original allocation and the alignment of interior boundaries.

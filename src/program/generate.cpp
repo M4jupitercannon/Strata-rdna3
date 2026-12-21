@@ -20818,6 +20818,32 @@ int main(int argc, char** argv) {
                                          interactive_chunk < piece && piece % 256 == 0;
                 double finish_ms = 0;
                 bool full_stride = false;
+                bool overlap = false;
+                bool early_read = false;
+#if defined(STRATA_USE_HIP) && __has_include("strata/core/geometry_selected.hpp") && !defined(_WIN32)
+                // The prompt uses main_stream and the main session. The verifier
+                // has its own nonblocking stream and the slots' private sessions.
+                // Never overlap host-doorbell windows: the reader may enter a
+                // driver call that needs the host to service a pending window.
+                static const int hip_overlap = [] {
+                    const char* v = std::getenv("STRATA_HIP_OVERLAP");
+                    if (!v) return 0;
+                    return !std::strcmp(v, "early") ? 2 : !std::strcmp(v, "1") ? 1 : 0;
+                }();
+                if (hip_overlap && interactive && batch_on() && decode_share > 0) {
+                    // Q4 can use DFlash2 for solo generation and ordinary verifier
+                    // rows for batch slots. Only the prompt owns the solo drafter.
+                    const bool independent = df2_solo && use_df2 && !batch_df2 && !use_mtp && !batch_mtp &&
+                                             o.no_prefill_borrow && !o.ple_sync_submit && !share_pool &&
+                                             prefill_src == srcp && !ajob && pending.empty() && o.pcie_frac == 0;
+                    overlap = independent && main_stream && ver.stream() && main_stream != ver.stream() &&
+                              ver.ar_live() && sp.reserve_uploads(C);
+                    early_read = overlap && hip_overlap == 2;
+                    if (!overlap)
+                        std::fprintf(stderr, "strata hip overlap: serial fallback (resident=%d, independent=%d, slot drafts=%d, async=%d, pcie=%.3f)\n",
+                                     (int) ver.ar_live(), (int) independent, (int) batch_df2, (int) !!ajob, (double) o.pcie_frac);
+                }
+#endif
                 if (lead.milliseconds && stages.empty() && !tp_on && !piped) {
                     auto now_ms = [] {
                         return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
@@ -20845,6 +20871,7 @@ int main(int argc, char** argv) {
                         while (ready()) {
                             const double target = decode_pace.budget(b0 - a0, piece, decode_share,
                                                                       initial, remaining(), elapsed);
+                            if (early_read && elapsed >= 125.0 && target > 2000.0) break;
                             if (elapsed >= target) break;
                             budget = target;
                             if (!step()) {
@@ -20883,7 +20910,44 @@ int main(int argc, char** argv) {
                     first_piece = false;
                     const int64_t r = std::min(b0, q + stride);
                     const auto tq = Clock::now();
-                    if (!run(q, r)) return false;
+                    double concurrent_ms = 0;
+                    if (overlap && batch_on() && !stop_req.load()) {
+                        // No loan, slot admission, refill or cache swap may change
+                        // the residency table until both sides have drained.
+                        struct ReadScope {
+                            bool& flag;
+                            explicit ReadScope(bool& f) : flag(f) { flag = true; }
+                            ~ReadScope() { flag = false; }
+                        } scope(in_prompt_read);
+                        std::string read_error;
+                        bool ok = true;
+                        int windows = 0;
+                        const int device = ver.device();
+                        auto reader = std::async(std::launch::async, [&, device, q, r] {
+                            const strata::core::OnDevice on(device);
+                            if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
+                            return sp.run(ids.data() + q, r - q, q, read_error);
+                        });
+                        while (batch_on() && !stop_req.load() &&
+                               reader.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+                            if (!batch_step()) { ok = false; break; }
+                            ++windows;
+                        }
+                        concurrent_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                        try {
+                            if (!reader.get()) { e = read_error; ok = false; }
+                        } catch (const std::exception& x) {
+                            e = x.what();
+                            ok = false;
+                        }
+                        if (!ok) {
+                            batch_fatal = true;
+                            if (e.empty()) e = "concurrent batch step failed";
+                            return false;
+                        }
+                        std::fprintf(stderr, "strata hip overlap: %lld prompt rows, %d windows in %.1f ms\n",
+                                     (long long) (r - q), windows, concurrent_ms);
+                    } else if (!run(q, r)) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                     if (interactive && trace)
                         std::fprintf(stderr, "strata trace: interactive prefill %lld tokens in %.1f ms\n",
@@ -20931,8 +20995,10 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     if (decode_share <= 0.0 || !batch_on()) continue;
-                    const double budget = std::max(finish_ms, decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count());
+                    const double budget = strata::program::uncovered_decode_ms(decode_share,
+                        std::chrono::duration<double, std::milli>(Clock::now() - tq).count(), finish_ms, concurrent_ms);
                     finish_ms = 0;
+                    if (budget <= 0) continue;
                     const auto td = Clock::now();
                     in_prompt_read = true;
                     do {
