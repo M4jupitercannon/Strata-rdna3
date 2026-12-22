@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::program {
@@ -110,6 +111,16 @@ inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool b
     chunk = std::max<int64_t>(chunk, 1);
     if (!layer_split || beside_slots) return chunk;
     return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
+}
+
+// With swaps and loans disabled, neither reader needs a recycled staging
+// buffer if every GPU miss already has a stable host address.
+template<class Resident>
+inline bool stable_misses(const int32_t* slots, std::size_t count, int64_t layers, int64_t experts, Resident resident) {
+    if (!slots || layers <= 0 || experts <= 0 || count / experts != (std::size_t) layers || count % experts) return false;
+    for (std::size_t i = 0; i < count; ++i)
+        if (slots[i] < 0 && !resident(i / experts, i % experts)) return false;
+    return true;
 }
 
 /// What a configuration has that keeps the concurrent read (STRATA_PIPED_CONCURRENT=1) off.

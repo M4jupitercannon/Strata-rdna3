@@ -16,6 +16,15 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
 int main() {
+    using strata::program::stable_misses;
+    int32_t slots[] = {0, -1, 1, -1};
+    auto in_ram = [](int64_t layer, int64_t expert) { return layer < 2 && expert == 1; };
+    CHECK(stable_misses(slots, 4, 2, 2, in_ram));
+    CHECK(!stable_misses(slots, 3, 2, 2, in_ram));
+    CHECK(!stable_misses(nullptr, 4, 2, 2, in_ram));
+    CHECK(!stable_misses(slots, 4, 2, 0, in_ram));
+    slots[2] = -1;
+    CHECK(!stable_misses(slots, 4, 2, 2, in_ram));
     using strata::program::uncovered_decode_ms;
     CHECK(uncovered_decode_ms(0.5, 600, 0, 0) == 300);
     CHECK(uncovered_decode_ms(0.5, 600, 0, 210) == 90);
