@@ -16739,6 +16739,7 @@ int main(int argc, char** argv) {
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
         long long admit_max_new = 0;
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
+        strata::program::DecodePace decode_pace;
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
             if (in_lines.empty()) return false;
@@ -16965,7 +16966,7 @@ int main(int argc, char** argv) {
         auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
-        auto batch_step = [&]() -> bool {
+        auto batch_step = [&](bool concurrent_read = false) -> bool {
 #if __has_include("strata/core/geometry_selected.hpp")
             {   // [claude 12-15] the last window's async commit has landed before this step stages or reads anything
                 WinEvt::get().host(1);
@@ -17124,9 +17125,9 @@ int main(int argc, char** argv) {
                 g_tap_src_pending = false;
             }
             if (!(tp_on ? tpv[0].run_slot_rows_tp(rows, S, tok, pos, win_pool_fn, dv_pool_user, outb, err)
-                        : ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err)) || drive.d.failed) {
+                        : ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err, concurrent_read)) || drive.d.failed) {
 #else
-            if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
+            if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err, concurrent_read) || drive.d.failed) {
 #endif
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
@@ -17490,6 +17491,9 @@ int main(int argc, char** argv) {
                 const double L = (double) g.n_layers;
                 const double e_vram = (double) (drive.d.cache_hits - bt_hits0), e_pcie = (double) (drive.d.offload_entries - bt_off_ent0),
                              e_cpu = (double) (drive.d.multi_entries - bt_cpu_ent0);
+                if (trace)
+                    std::fprintf(stderr, "strata trace: batch expert routes VRAM %.0f PCIe %.0f CPU %.0f\n",
+                                 e_vram, e_pcie, e_cpu);
                 const double e_all = std::max(e_vram + e_pcie + e_cpu, 1.0);
                 std::string per_stage;   // every stage's own host wait for its GPU and its pool time (run_slot_rows recurses)
                 for (size_t k = 0; k <= stages.size(); ++k) {
@@ -20132,6 +20136,31 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_BATCH_DECODE_SHARE");
                 return v != nullptr ? std::max(0.0, std::atof(v)) : 0.5;
             }();
+            static const int decode_first_ms = [] {
+                const char* value = std::getenv("STRATA_DECODE_FIRST_MS");
+                if (!value) return 0;
+                if (std::strcmp(value, "adaptive") == 0) return -1;
+                int ms = 0;
+                const auto parsed = std::from_chars(value, value + std::strlen(value), ms);
+                if (parsed.ec != std::errc{} || *parsed.ptr || ms < 0 || ms > 4000) {
+                    std::fprintf(stderr, "strata: ignoring invalid STRATA_DECODE_FIRST_MS (expected adaptive or 0..4000)\n");
+                    return 0;
+                }
+                return ms;
+            }();
+            strata::program::DecodeFirst lead{decode_first_ms};
+            static const int interactive_chunk = [] {
+                const char* value = std::getenv("STRATA_INTERACTIVE_CHUNK");
+                if (!value || !std::strcmp(value, "0")) return 0;
+                int cap = 0;
+                auto end = value + std::strlen(value);
+                const auto parsed = std::from_chars(value, end, cap);
+                if (parsed.ec == std::errc{} && parsed.ptr == end && cap >= 1024 &&
+                    cap <= 16384 && cap % 256 == 0) return cap;
+                std::fprintf(stderr, "strata: invalid STRATA_INTERACTIVE_CHUNK (use 0 or 1024..16384 in steps of 256)\n");
+                return 0;
+            }();
+            bool first_piece = true;
             bool batch_fatal = false;
             int64_t il_parts = 0;   // the slots' windows run between this prompt's chunks
             double il_ms = 0;
@@ -20592,9 +20621,7 @@ int main(int argc, char** argv) {
                 // the expert source recycles the buffers it hands out (the GGUF in place, an unbuffered source, the
                 // I/O read-ahead: one thread at a time).  Pictures are read the usual way (their rows go up through
                 // pinned slots of a size known only then).
-                static const bool pr_conc = [&] {
-                    const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
-                    if (v == nullptr || std::atoi(v) == 0) return false;
+                auto concurrent_read_blocker = [&](bool frozen = false) {
                     auto env_on = [](const char* k) {
                         const char* x = std::getenv(k);
                         return x != nullptr && std::atoi(x) != 0;
@@ -20608,8 +20635,19 @@ int main(int argc, char** argv) {
                     s.helper_caches = prefill_src != srcp;
                     for (int r = 0; r < 3; ++r) s.helper_caches |= o.expert_cache_remote[(size_t) r] > 0;
                     s.staged_source = srcp == &src && src.stages_blobs();
+                    // A staged GGUF can still be read concurrently when every miss
+                    // resolves in stable host RAM. Recheck after each table change.
+                    if (frozen && s.staged_source && src.complement_ready())
+                        s.staged_source = !strata::program::stable_misses(
+                            host_res.data(), host_res.size(), g.n_layers, g.n_expert,
+                            [&](int64_t l, int64_t x) { return src.resident_blob(l, x) != nullptr; });
                     s.other_source = srcp != &src && srcp != &arena_src;
-                    if (const char* why = strata::program::concurrent_read_off(s)) {
+                    return strata::program::concurrent_read_off(s);
+                };
+                static const bool pr_conc = [&] {
+                    const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
+                    if (v == nullptr || std::atoi(v) == 0) return false;
+                    if (const char* why = concurrent_read_blocker()) {
                         std::fprintf(stderr, "strata batch: STRATA_PIPED_CONCURRENT is off beside %s\n", why);
                         return false;
                     }
@@ -20905,11 +20943,168 @@ int main(int argc, char** argv) {
                 }
                 int64_t piece = piece_now();
                 if (piece <= 0) return run(a0, b0);
+                const bool single_text = o.batch > 0 && stages.empty() && !tp_on && !piped &&
+                                         !planned && req_imgs.empty();
+                const bool interactive = single_text && interactive_chunk &&
+                                         interactive_chunk < piece && piece % 256 == 0;
+                double finish_ms = 0;
+                bool full_stride = false;
+                bool overlap = false;
+                bool early_read = false;
+                bool sized_lead = false;
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+                static const int hip_overlap = [] {
+                    const char* v = std::getenv("STRATA_HIP_OVERLAP");
+                    if (!v) return 0;
+                    if (!std::strcmp(v, "sized")) return 3;
+                    return !std::strcmp(v, "early") ? 2 : !std::strcmp(v, "1") ? 1 : 0;
+                }();
+                if (hip_overlap && single_text && batch_on() && decode_share > 0) {
+                    // The reader owns the main session and solo drafter. A slot may
+                    // share immutable weights but needs private KV, rows and stream.
+                    bool solo_only = false;
+#if defined(STRATA_HAVE_DFLASH2) && __has_include("strata/core/geometry_selected.hpp")
+                    solo_only = df2_solo && use_df2 && !batch_df2 && !use_mtp && !batch_mtp;
+#endif
+                    const bool resident = ver.ar_live();
+                    const bool private_mtp = use_mtp && !df2_solo && batch_mtp &&
+#if defined(STRATA_HAVE_DFLASH2) && __has_include("strata/core/geometry_selected.hpp")
+                        !use_df2 && !batch_df2 &&
+#endif
+                        slot_mtp.size() == bs.size() && slot_mtp_rows.size() == bs.size() &&
+                        std::all_of(slot_mtp.begin(), slot_mtp.end(), [&](const auto& d) {
+                            return d && d->device() == ver.device() && d->stream() &&
+                                   d->stream() != main_stream && d->stream() != mtp.stream();
+                        });
+                    const bool independent = o.no_prefill_borrow && !o.ple_sync_submit && !share_pool &&
+                        prefill_src == srcp && !ajob && pending.empty() && o.pcie_frac == 0 &&
+                        main_stream && ver.stream() && main_stream != ver.stream();
+                    const char* blocker = concurrent_read_blocker(independent && private_mtp);
+                    overlap = independent && ((solo_only && resident) || (private_mtp && !blocker)) &&
+                              sp.reserve_uploads(C);
+                    if (overlap && private_mtp && !mtp.reserve_prefill(C, e)) return false;
+                    early_read = overlap && hip_overlap == 2;
+                    sized_lead = overlap && interactive && hip_overlap == 3;
+                    if (!overlap)
+                        std::fprintf(stderr, "strata hip overlap: serial fallback (resident=%d, independent=%d, private MTP=%d, async=%d, source=%s)\n",
+                                     (int) resident, (int) independent, (int) private_mtp, (int) !!ajob, blocker ? blocker : "ok");
+                }
+#endif
+                if (lead.milliseconds && stages.empty() && !tp_on && !piped && req_imgs.empty()) {
+                    auto now_ms = [] {
+                        return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
+                    };
+                    const double start_ms = now_ms();
+                    auto ready = [&] { return !stop_req.load() && batch_on(); };
+                    auto step = [&] {
+                        in_prompt_read = true;
+                        const bool ok = batch_step();
+                        in_prompt_read = false;
+                        return ok;
+                    };
+                    const bool fixed = lead.milliseconds > 0;
+                    if (lead.milliseconds < 0 && b0 - a0 >= 4096 && ready()) {
+                        lead.milliseconds = 0;
+                        // Use the longest active slot since a window advances
+                        // the batch together. Respect holds as well as max_new.
+                        auto remaining = [&] {
+                            int64_t left = 0;
+                            for (const BSlot& sl : bs) if (sl.active && !sl.stop)
+                                left = std::max<int64_t>(left, strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced);
+                            return left;
+                        };
+                        const int64_t initial = remaining();
+                        double elapsed = 0, budget = 0;
+                        while (ready()) {
+                            // When sharing the card the next piece is the interactive
+                            // cap, not the full prefill allocation. Avoid lending the
+                            // reader more time than this smaller piece can cover.
+                            const int64_t next_rows = sized_lead ? interactive_chunk : piece;
+                            const double target = decode_pace.budget(b0 - a0, next_rows, decode_share,
+                                                                      initial, remaining(), elapsed);
+                            if (early_read && elapsed >= 125.0 && target > 2000.0) break;
+                            if (elapsed >= target) break;
+                            budget = target;
+                            if (!step()) {
+                                batch_fatal = true;
+                                e = "adaptive decode step failed";
+                                return false;
+                            }
+                            elapsed = now_ms() - start_ms;
+                        }
+                        if (interactive && decode_share > 0) {
+                            finish_ms = strata::program::finish_slice_ms(initial, remaining(), elapsed);
+                            const char* tail = std::getenv("STRATA_INTERACTIVE_TAIL");
+                            full_stride = tail && !std::strcmp(tail, "1") &&
+                                decode_pace.long_tail(b0 - a0, piece, decode_share, initial, remaining(), elapsed);
+                            if (full_stride)
+                                std::fprintf(stderr, "strata batch: long decode tail, restoring full prefill stride\n");
+                        }
+                        std::fprintf(stderr, "strata batch: adaptive decode %.1f ms (budget %.1f ms, cap %.1f ms, "
+                                             "%lld tokens left of %lld)\n", elapsed, budget, decode_pace.ceiling(b0 - a0),
+                                     (long long) remaining(), (long long) initial);
+                    } else if (!lead.before_read(b0 - a0, ready, step, now_ms)) {
+                        batch_fatal = true;
+                        e = "decode-first batch step failed";
+                        return false;
+                    }
+                    if (fixed && !lead.milliseconds)
+                        std::fprintf(stderr, "strata batch: decode first %.1f ms (budget %d ms)\n",
+                                     now_ms() - start_ms, decode_first_ms);
+                }
                 for (int64_t q = a0; q < b0;) {
-                    const int64_t r = std::min(b0, q + piece);
+                    const int64_t stride = interactive && !full_stride
+                        ? strata::program::interactive_piece(piece, interactive_chunk, b0 - q, first_piece, batch_on())
+                        : piece;
+                    if (interactive && first_piece && b0 - a0 == req_chunk_len)
+                        req_chunk = std::min(stride, b0 - a0);
+                    first_piece = false;
+                    const int64_t r = std::min(b0, q + stride);
                     const auto tq = Clock::now();
-                    if (!run(q, r)) return false;
+                    double concurrent_ms = 0;
+                    if (overlap && batch_on() && !stop_req.load()) {
+                        // No loan, slot admission, refill or cache swap may change
+                        // the residency table until both sides have drained.
+                        struct ReadScope {
+                            bool& flag;
+                            explicit ReadScope(bool& f) : flag(f) { flag = true; }
+                            ~ReadScope() { flag = false; }
+                        } scope(in_prompt_read);
+                        std::string read_error;
+                        bool ok = true;
+                        int windows = 0;
+                        const int device = ver.device();
+                        auto reader = std::async(std::launch::async, [&, device, q, r] {
+                            const strata::core::OnDevice on(device);
+                            if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
+                            return sp.run(ids.data() + q, r - q, q, read_error);
+                        });
+                        while (batch_on() && !stop_req.load() &&
+                               reader.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+                            if (!batch_step(true)) { ok = false; break; }
+                            ++windows;
+                        }
+                        concurrent_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                        try {
+                            if (!reader.get()) { e = read_error; ok = false; }
+                        } catch (const std::exception& x) {
+                            e = x.what();
+                            ok = false;
+                        }
+                        if (!ok) {
+                            batch_fatal = true;
+                            if (e.empty()) e = "concurrent batch step failed";
+                            return false;
+                        }
+                        std::fprintf(stderr, "strata hip overlap: %lld prompt rows, %d windows in %.1f ms\n",
+                                     (long long) (r - q), windows, concurrent_ms);
+                    } else if (!run(q, r)) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                    if (interactive && trace)
+                        std::fprintf(stderr, "strata trace: interactive prefill %lld tokens in %.1f ms\n",
+                                     (long long) (r - q), piece_ms);
+                    if (decode_first_ms < 0 && stages.empty() && !tp_on && !piped && r - q == C)
+                        decode_pace.observe(C, piece_ms);
                     if (pr_on && r < b0) pr_prev_piece_ms = piece_ms;
                     const int64_t piece_tokens = r - q;
                     q = r;
@@ -20951,7 +21146,10 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     if (decode_share <= 0.0 || !batch_on()) continue;
-                    const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                    const double budget = strata::program::uncovered_decode_ms(decode_share,
+                        std::chrono::duration<double, std::milli>(Clock::now() - tq).count(), finish_ms, concurrent_ms);
+                    finish_ms = 0;
+                    if (budget <= 0) continue;
                     const auto td = Clock::now();
                     in_prompt_read = true;
                     do {
