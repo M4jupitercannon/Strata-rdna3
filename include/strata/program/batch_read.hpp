@@ -1,15 +1,42 @@
 // include/strata/program/batch_read.hpp - how --batch reads a prompt in pieces (header-only: it is arithmetic).
 //
 // A prompt read with --batch stops between two pieces to (a) let the slots decode and (b) look for a BYIELD (a
-// shorter request is waiting).  By default the pieces use whole chunks. A single-card text read can opt into
-// smaller aligned pieces while the allocation stays the same.
+// shorter request is waiting).  By default pieces use whole chunks. Single-card text reads can opt into
+// smaller aligned pieces while retaining the full allocation.
 #pragma once
 
 #include <algorithm>
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 
 namespace strata::program {
+
+// Decode while a prefill piece is in flight. Credit that time against
+// (rather than adding it to) the next interleave.
+inline double uncovered_decode_ms(double share, double read_ms, double finish_ms, double concurrent_ms) {
+    return std::max(0.0, std::max(finish_ms, share * read_ms) - concurrent_ms);
+}
+
+// Fixed cuts keep rounding independent of other active slots.
+inline int64_t interactive_piece(int64_t full, int64_t cap) { return cap > 0 && cap < full ? cap : full; }
+
+// Keep a short first scheduling interval for a new long prompt. After that,
+// spend the whole buffer unless a reply is actually streaming. The caller
+// retains the original allocation and the alignment of interior boundaries.
+inline int64_t interactive_piece(int64_t full, int64_t cap, int64_t remaining,
+                                 bool first, bool streaming) {
+    if (!cap || cap >= full || (!streaming && (!first || remaining <= full)))
+        return full;
+    return cap;
+}
+
+// A nearly finished stream can otherwise incur several small prefill stalls
+// even after receiving most of its decode allowance. Estimate one last slice.
+inline double finish_slice_ms(int64_t initial, int64_t left, double spent) {
+    if (left <= 0 || left >= initial || spent < 125.0) return 0.0;
+    const double tail = spent * left / (initial - left);
+    return tail <= 1500.0 ? std::min(1600.0, tail * 1.15) : 0.0;
+}
 
 // One observation per full prefill chunk. Keep this on the engine thread:
 // a yielded read resumes in a new admission, but on the same card.
@@ -26,6 +53,13 @@ struct DecodePace {
     // engine a short probe is enough: learn the chunk cost before lending more.
     double ceiling(int64_t tokens) const {
         return ms_per_token > 0 ? std::min(4000.0, 0.5 * tokens * ms_per_token) : 125.0;
+    }
+
+    bool long_tail(int64_t tokens, int64_t piece, double share, int64_t initial,
+                   int64_t left, double spent) const {
+        if (ms_per_token <= 0 || tokens <= piece || spent < 125 || left <= 0 || left >= initial) return false;
+        const double estimate = spent * left / (initial - left);
+        return estimate > 1.5 * (ceiling(tokens) + piece * ms_per_token * share);
     }
 
     // Re-evaluate at window boundaries using the observed decode rate.
@@ -82,9 +116,15 @@ inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool b
     return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
 }
 
-// The piece with STRATA_INTERACTIVE_CHUNK: the cap on every piece, whether or not a reply is streaming.  Where a prompt is cut
-// changes the rounding, and with it possibly the reply, so the cuts may not depend on what else the card is doing.
-inline int64_t interactive_piece(int64_t full, int64_t cap) { return cap > 0 && cap < full ? cap : full; }
+// With swaps and loans disabled, neither reader needs a recycled staging
+// buffer if every GPU miss already has a stable host address.
+template<class Resident>
+inline bool stable_misses(const int32_t* slots, std::size_t count, int64_t layers, int64_t experts, Resident resident) {
+    if (!slots || layers <= 0 || experts <= 0 || count / experts != (std::size_t) layers || count % experts) return false;
+    for (std::size_t i = 0; i < count; ++i)
+        if (slots[i] < 0 && !resident(i / experts, i % experts)) return false;
+    return true;
+}
 
 /// What a configuration has that keeps the concurrent read (STRATA_PIPED_CONCURRENT=1) off.
 struct ConcurrentReadSetup {
@@ -98,21 +138,6 @@ struct ConcurrentReadSetup {
                                     ///< it recycles the buffers it hands out, one thread at a time
     bool other_source = false;      ///< an expert source that is neither the GGUF source nor the arena
 };
-
-// With swaps and loans disabled, neither reader needs a recycled staging
-// buffer if every GPU miss already has a stable host address.
-template<class Resident>
-inline bool stable_misses(const int32_t* slots, std::size_t count, int64_t layers, int64_t experts, Resident resident) {
-    if (!slots || layers <= 0 || experts <= 0 || count / experts != (std::size_t) layers || count % experts) return false;
-    for (std::size_t i = 0; i < count; ++i)
-        if (slots[i] < 0 && !resident(i / experts, i % experts)) return false;
-    return true;
-}
-
-// Count time already spent advancing slots towards the regular decode slice.
-inline double uncovered_decode_ms(double share, double read_ms, double concurrent_ms) {
-    return std::max(0.0, share * read_ms - concurrent_ms);
-}
 
 /// Why the concurrent read stays off with `s` (the first reason, for the log line), or nullptr when it can run.
 inline const char* concurrent_read_off(const ConcurrentReadSetup& s) {

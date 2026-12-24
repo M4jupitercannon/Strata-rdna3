@@ -16,6 +16,38 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
 int main() {
+    using strata::program::stable_misses;
+    int32_t slots[] = {0, -1, 1, -1};
+    auto in_ram = [](int64_t layer, int64_t expert) { return layer < 2 && expert == 1; };
+    CHECK(stable_misses(slots, 4, 2, 2, in_ram));
+    CHECK(!stable_misses(slots, 3, 2, 2, in_ram));
+    CHECK(!stable_misses(nullptr, 4, 2, 2, in_ram));
+    CHECK(!stable_misses(slots, 4, 2, 0, in_ram));
+    slots[2] = -1;
+    CHECK(!stable_misses(slots, 4, 2, 2, in_ram));
+    using strata::program::uncovered_decode_ms;
+    CHECK(uncovered_decode_ms(0.5, 600, 0, 0) == 300);
+    CHECK(uncovered_decode_ms(0.5, 600, 0, 210) == 90);
+    CHECK(uncovered_decode_ms(0.5, 600, 0, 650) == 0);
+    CHECK(uncovered_decode_ms(0.5, 600, 950, 350) == 600);
+    CHECK(uncovered_decode_ms(0, 600, 0, 0) == 0);
+    using strata::program::interactive_piece;
+    CHECK(interactive_piece(16384, 0) == 16384);
+    CHECK(interactive_piece(16384, 4096) == 4096);
+    CHECK(interactive_piece(4096, 4096) == 4096);
+    CHECK(interactive_piece(2048, 4096) == 2048);
+    using strata::program::finish_slice_ms;
+    CHECK(interactive_piece(16384, 0, 65536, true, true) == 16384);
+    CHECK(interactive_piece(16384, 4096, 65536, true, false) == 4096);
+    CHECK(interactive_piece(16384, 4096, 61440, false, false) == 16384);
+    CHECK(interactive_piece(16384, 4096, 61440, false, true) == 4096);
+    CHECK(interactive_piece(16384, 4096, 16384, true, false) == 16384);
+    CHECK(interactive_piece(2048, 4096, 8192, true, true) == 2048);
+    CHECK(finish_slice_ms(500, 500, 200) == 0);
+    CHECK(finish_slice_ms(500, 0, 1000) == 0);
+    CHECK(finish_slice_ms(500, 250, 2000) == 0);
+    CHECK(finish_slice_ms(500, 100, 4000) == 1150);
+    CHECK(finish_slice_ms(500, 250, 1500) == 1600);
     strata::program::DecodePace pace;
     CHECK(pace.ceiling(65536) == 125);  // no observations yet
     pace.observe(0, 100);
@@ -24,10 +56,18 @@ int main() {
     pace.observe(16384, 2048);
     CHECK(pace.ceiling(4096) == 256);
     CHECK(pace.ceiling(65536) == 4000);
+    CHECK(pace.long_tail(60000, 16384, 0.5, 1000, 988, 125));
+    CHECK(!pace.long_tail(60000, 16384, 0.5, 500, 488, 125));
+    CHECK(!pace.long_tail(60000, 16384, 0.5, 500, 500, 125));
+    CHECK(!pace.long_tail(60000, 16384, 0.5, 500, 89, 4000));
+    CHECK(!pace.long_tail(8192, 16384, 0.5, 1000, 988, 125));
     CHECK(pace.budget(65536, 16384, 0.5, 500, 500, 0) == 125);
     CHECK(pace.budget(65536, 16384, 0.5, 500, 500, 150) == 150);  // stalled
     CHECK(pace.budget(65536, 16384, 0.5, 500, 0, 150) == 150);  // done
     CHECK(pace.budget(65536, 16384, 0.5, 500, 480, 200) == 4000);  // hits cap
+    // The next piece can cover less decode work than the allocated buffer.
+    CHECK(pace.budget(65536, 4096, 0.5, 500, 450, 350) >
+          pace.budget(65536, 16384, 0.5, 500, 450, 350));
     // At the boundary, finish before the read even when only the last window remains.
     CHECK(pace.budget(65536, 16384, 0.5, 500, 450, 200) == 2000);
     CHECK(pace.budget(65536, 16384, 0.5, 500, 5, 1980) == 2000);
@@ -70,11 +110,6 @@ int main() {
     // no --batch, or the pipelined groups: one run
     CHECK(batch_read_piece(false, false, false, false, 2048, 8) == 0);
     CHECK(batch_read_piece(true, true, true, false, 2048, 8) == 0);
-    using strata::program::interactive_piece;
-    CHECK(interactive_piece(16384, 0) == 16384);
-    CHECK(interactive_piece(16384, 4096) == 4096);
-    CHECK(interactive_piece(4096, 4096) == 4096);
-    CHECK(interactive_piece(2048, 4096) == 2048);
     // one GPU: a chunk per piece, whether or not a slot decodes (the yield point is the chunk boundary)
     CHECK(batch_read_piece(true, false, false, false, 2048, 8) == 2048);
     CHECK(batch_read_piece(true, false, false, true, 2048, 8) == 2048);
@@ -90,21 +125,6 @@ int main() {
     // a piece is always a multiple of the chunk
     for (int64_t c : {256, 1000, 2048, 4096})
         for (int64_t k : {1, 3, 8, 16}) CHECK(batch_read_piece(true, false, true, false, c, k) % c == 0);
-    using strata::program::stable_misses;
-    int32_t slots[] = {0, -1, 1, -1};
-    auto in_ram = [](int64_t layer, int64_t expert) { return layer < 2 && expert == 1; };
-    CHECK(stable_misses(slots, 4, 2, 2, in_ram));
-    CHECK(!stable_misses(slots, 3, 2, 2, in_ram));
-    CHECK(!stable_misses(nullptr, 4, 2, 2, in_ram));
-    CHECK(!stable_misses(slots, 4, 2, 0, in_ram));
-    slots[2] = -1;
-    CHECK(!stable_misses(slots, 4, 2, 2, in_ram));
-    using strata::program::uncovered_decode_ms;
-    CHECK(uncovered_decode_ms(0.5, 600, 0) == 300);
-    CHECK(uncovered_decode_ms(0.5, 600, 210) == 90);
-    CHECK(uncovered_decode_ms(0.5, 600, 650) == 0);
-    CHECK(uncovered_decode_ms(0, 600, 0) == 0);
-
     // concurrent_read_off (STRATA_PIPED_CONCURRENT): runs with nothing set; each setting alone keeps it off, named
     CHECK(concurrent_read_off({}) == nullptr);
     bool ConcurrentReadSetup::*const each[] = {

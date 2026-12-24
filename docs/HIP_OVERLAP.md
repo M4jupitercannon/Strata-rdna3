@@ -1,7 +1,8 @@
 # Experimental single-card HIP prefill and decode
 
 Disabled by default on Linux HIP. Use separate prefill storage
-(`--no-prefill-borrow`), `--pcie-frac 0`, and batch slots. Supported paths include
+(`--no-prefill-borrow`), `--pcie-frac 0`, batch slots and a positive decode share.
+The interactive chunk cap and decode lead are optional. Supported paths include
 
 * Solo DFlash2 with ordinary batch rows and fully resident experts.
 * Batch MTP with private slot KV, residual rows and draft streams.
@@ -9,11 +10,19 @@ Disabled by default on Linux HIP. Use separate prefill storage
   source needs stable RAM addresses for every expert missing from VRAM
   at the start of the read. The check repeats after cache changes.
 
-Set `STRATA_HIP_OVERLAP=1` to let the prompt reader and active batch
-slots run concurrently. Use the same `--prefill` size and independent
-buffers for both arms of a comparison. Unset the variable for serial
-execution. Changing the buffer allocation can change how many experts
-fit on the card.
+For example, keep `--prefill 16384` and set `STRATA_INTERACTIVE_CHUNK=4096`
+with `STRATA_DECODE_FIRST_MS=adaptive`. A long read starts with a smaller
+piece, then returns to the full stride when no slot is decoding.
+This changes the scheduling interval without shrinking the allocation.
+
+Set `STRATA_HIP_OVERLAP=1` in the engine environment to keep the usual
+decode-first allowance and run subsequent prompt pieces on a reader
+thread while the serving thread advances the active slots. For an
+earlier start, `STRATA_HIP_OVERLAP=early` ends the adaptive lead after
+its probe when the projected budget exceeds two seconds. Unset the
+variable to retain sequential scheduling. A third mode,
+`STRATA_HIP_OVERLAP=sized`, uses the interactive chunk size in the
+adaptive lead's estimate of how much work the next interleave can cover.
 
 The main session uses its existing nonblocking prompt stream. The
 verifier uses a different nonblocking stream and separate slot state.
@@ -30,6 +39,10 @@ Multi-card reads, images, shared CPU pools, asynchronous cache changes
 and synchronous PLE submission stay serial. Check for `serial fallback`
 and count `strata hip overlap` windows to confirm that decoding advanced
 during a prompt read. These are host scheduling measurements.
+`STRATA_TRACE=1` also reports batch decode routes for VRAM, PCIe and CPU.
+Divide VRAM routes by the sum of all three over the measured interval.
+A zero denominator means the result is unavailable.
+Use a GPU profiler to measure simultaneous kernel execution.
 
 Benchmark with and without separate storage on the sequential path
 to distinguish memory effects from overlap. Also check simultaneous
