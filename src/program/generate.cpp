@@ -21031,6 +21031,10 @@ int main(int argc, char** argv) {
                                          !planned && req_imgs.empty();
                 const bool interactive = single_text && interactive_chunk &&
                                          interactive_chunk < piece && piece % 256 == 0;
+                static const bool dynamic_chunk = [] {
+                    const char* v = std::getenv("STRATA_INTERACTIVE_DYNAMIC");
+                    return v && !std::strcmp(v, "1");
+                }();
                 double finish_ms = 0;
                 bool full_stride = false;
                 bool overlap = false;
@@ -21119,7 +21123,7 @@ int main(int argc, char** argv) {
                         if (interactive && decode_share > 0) {
                             finish_ms = strata::program::finish_slice_ms(initial, remaining(), elapsed);
                             const char* tail = std::getenv("STRATA_INTERACTIVE_TAIL");
-                            full_stride = tail && !std::strcmp(tail, "1") &&
+                            full_stride = dynamic_chunk && tail && !std::strcmp(tail, "1") &&
                                 decode_pace.long_tail(b0 - a0, piece, decode_share, initial, remaining(), elapsed);
                             if (full_stride)
                                 std::fprintf(stderr, "strata batch: long decode tail, restoring full prefill stride\n");
@@ -21137,15 +21141,19 @@ int main(int argc, char** argv) {
                                      now_ms() - start_ms, decode_first_ms);
                 }
                 for (int64_t q = a0; q < b0;) {
-                    const int64_t stride = interactive && !full_stride
-                        ? strata::program::interactive_piece(piece, interactive_chunk, b0 - q, first_piece, batch_on())
-                        : piece;
+                    int64_t stride = piece;
+                    if (interactive && !full_stride) {
+                        stride = dynamic_chunk
+                            ? strata::program::interactive_piece(piece, interactive_chunk, b0 - q, first_piece, batch_on())
+                            : strata::program::interactive_piece(piece, interactive_chunk);
+                    }
                     if (interactive && first_piece && b0 - a0 == req_chunk_len)
                         req_chunk = std::min(stride, b0 - a0);
                     first_piece = false;
                     const int64_t r = std::min(b0, q + stride);
                     const auto tq = Clock::now();
                     double concurrent_ms = 0;
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
                     if (overlap && batch_on() && !stop_req.load()) {
                         // No loan, slot admission, refill or cache swap may change
                         // the residency table until both sides have drained.
@@ -21182,7 +21190,9 @@ int main(int argc, char** argv) {
                         }
                         std::fprintf(stderr, "strata hip overlap: %lld prompt rows, %d windows in %.1f ms\n",
                                      (long long) (r - q), windows, concurrent_ms);
-                    } else if (!run(q, r)) return false;
+                    } else
+#endif
+                    if (!run(q, r)) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                     if (interactive && trace)
                         std::fprintf(stderr, "strata trace: interactive prefill %lld tokens in %.1f ms\n",

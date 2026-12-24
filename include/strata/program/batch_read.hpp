@@ -17,6 +17,9 @@ inline double uncovered_decode_ms(double share, double read_ms, double finish_ms
     return std::max(0.0, std::max(finish_ms, share * read_ms) - concurrent_ms);
 }
 
+// Fixed cuts keep rounding independent of other active slots.
+inline int64_t interactive_piece(int64_t full, int64_t cap) { return cap > 0 && cap < full ? cap : full; }
+
 // Keep a short first scheduling interval for a new long prompt. After that,
 // spend the whole buffer unless a reply is actually streaming. The caller
 // retains the original allocation and the alignment of interior boundaries.

@@ -44,7 +44,12 @@ Set `STRATA_INTERACTIVE_CHUNK` to a multiple of 256 between 1024 and
 Choose a value below the engine's allocated prefill chunk. The option
 applies to unplanned single-GPU text reads in batch mode.
 
-For a prompt longer than the allocated chunk, the first piece is capped
+By default the cap applies to every piece, as described in
+[Interactive prefill](INTERACTIVE_PREFILL.md). To opt into load-dependent
+cuts, set `STRATA_INTERACTIVE_DYNAMIC=1`. This can change rounding and
+the generated reply depending on other requests.
+
+In dynamic mode, for a prompt longer than the allocated chunk, the first piece is capped
 so an arriving request can be admitted at an earlier boundary. While any
 slot is decoding, subsequent pieces use the cap too. Otherwise the next
 piece can use the full buffer. This changes read boundaries, not the
@@ -59,7 +64,7 @@ chunking alone leave `STRATA_DECODE_FIRST_MS` unset. Check the tradeoff
 between prompt throughput and reply stalls for your own workload. Smaller
 pieces can change numerical output and increase the cost of long reads.
 
-Set `STRATA_INTERACTIVE_TAIL=1` alongside adaptive decode and the chunk cap
+In dynamic mode, set `STRATA_INTERACTIVE_TAIL=1` alongside adaptive decode and the chunk cap
 to restore normal read strides when the remaining decode looks expensive.
 After measuring at least 125 ms of decode progress, this option estimates
 the time to the slot's output limit. If that exceeds 1.5 times the sum of

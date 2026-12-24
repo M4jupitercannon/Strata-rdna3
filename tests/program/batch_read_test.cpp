@@ -32,6 +32,10 @@ int main() {
     CHECK(uncovered_decode_ms(0.5, 600, 950, 350) == 600);
     CHECK(uncovered_decode_ms(0, 600, 0, 0) == 0);
     using strata::program::interactive_piece;
+    CHECK(interactive_piece(16384, 0) == 16384);
+    CHECK(interactive_piece(16384, 4096) == 4096);
+    CHECK(interactive_piece(4096, 4096) == 4096);
+    CHECK(interactive_piece(2048, 4096) == 2048);
     using strata::program::finish_slice_ms;
     CHECK(interactive_piece(16384, 0, 65536, true, true) == 16384);
     CHECK(interactive_piece(16384, 4096, 65536, true, false) == 4096);
