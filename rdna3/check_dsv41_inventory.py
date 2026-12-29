@@ -42,7 +42,8 @@ FUSED = FUSED_IQ | FUSED_TQ | {"MXFP4"}
 ROLE_TYPES = {
     "dense": (frozenset({"BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K"}), "ds4_model.cu mat()"),
     "float": (frozenset({"F32", "F16", "BF16", "Q8_0"}), "ds4_model.cu f32() / f16raw()"),
-    "embedding": (FUSED | {"BF16", "Q8_0", "Q5_K", "Q6_K"}, "ds4_model.cu embed.weight / gg_type_of()"),
+    # (no trellis types: the host decodes the table with ggml's own to_float, and ggml's tables have none of them)
+    "embedding": (FUSED_IQ | {"MXFP4", "BF16", "Q8_0", "Q5_K", "Q6_K"}, "ds4_model.cu embed.weight / ds4_gg_cpu.cpp gg_row_to_bf16()"),
     "engram table": (frozenset({"MXFP8", "Q6_K", "IQ4_NL"}), "ds4_model.cu Engram table"),
     "routed expert": (FUSED, "ds4_iq.cu DS4_IQ_SWITCH / ds4_tq.cu / ds4_gguf.cu"),
 }
@@ -418,7 +419,12 @@ class Check:
                             ("primes", 27, whole and len(layers) * cols), ("offsets", 27, whole and len(layers) * cols)):
             v, t = k(key), self.ints.get("engram_%s.weight" % key)
             if isinstance(v, list):
-                lists[key], have = v, len(v)
+                have = len(v)
+                if all(type(x) is int for x in v):
+                    lists[key] = v
+                else:
+                    self.bad("Engram: %s%s holds values that are not integers - pass --engram-meta with a GGUF that has it"
+                             % (a, key))
             elif t:
                 have = t[1]
                 self.notes.append("engram_%s.weight: type and size checked, its values are payload and were not read" % key)

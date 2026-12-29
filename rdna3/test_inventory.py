@@ -216,6 +216,17 @@ class Inventory(unittest.TestCase):
                 self.retype(name, typ)
                 self.rejected(name, CI.type_name(ID.get(typ, typ)))
 
+    def test_embedding_types(self):
+        """The host decodes the table with ggml's to_float: every block type but the trellis ones, which ggml does not have."""
+        for typ in sorted(CI.FUSED | {"BF16", "Q8_0", "Q5_K", "Q6_K"}):
+            with self.subTest(typ):
+                self.kv, self.t = model()
+                self.retype("token_embd.weight", typ)
+                if typ.startswith("TQ"):
+                    self.rejected("token_embd.weight", "embedding " + typ)
+                else:
+                    self.assertEqual(self.problems(), [])
+
     def test_weight_stored_as_integers_is_missing(self):
         self.retype("blk.0.attn_kv.weight", "I32")
         self.rejected("blk.0.attn_kv.weight", "missing")
@@ -293,6 +304,15 @@ class Inventory(unittest.TestCase):
                 self.kv, self.t = model()
                 del self.kv[A + "engram." + key]
                 self.rejected("Engram", key, "--engram-meta")
+
+    def test_engram_lists_of_strings(self):
+        for key in ("token_map", "multipliers", "primes", "offsets"):
+            with self.subTest(key):
+                self.kv, self.t = model()
+                self.kv[A + "engram." + key] = [str(x) for x in self.kv[A + "engram." + key]]
+                self.rejected("Engram", A + "engram." + key, "not integers")
+                del self.t["blk.0.attn_kv.weight"]   # the file's other problems are still reported
+                self.assertEqual(len(self.problems()), 2)
 
     def test_engram_table_smaller_than_its_hash(self):
         self.t["blk.1.engram_embd.weight"] = ("IQ4_NL", [EHD, 5 * COLS - 1])
