@@ -5,13 +5,13 @@ The default is 0 (disabled). Set a fixed allowance in whole milliseconds
 from 0 through 4000, or use `adaptive`. Invalid values emit a warning and
 disable the feature.
 
-When a single-GPU batch admission begins a read of at least 4096 tokens
+When a text-only single-GPU batch admission begins a read of at least 4096 tokens
 and another slot is generating, the engine can spend this allowance on
 active decode slots before starting that read. It stops when the slots
 finish, cancellation is observed, or the budget expires. A window already
 in progress finishes before the time check. The allowance is shared by
-the active slots and is consumed at most once per admission, including
-when the server resubmits a partially read prompt.
+the active slots and is consumed at most once per admission. A prompt
+resubmitted after yielding starts a new admission.
 
 ## Adaptive allowance
 

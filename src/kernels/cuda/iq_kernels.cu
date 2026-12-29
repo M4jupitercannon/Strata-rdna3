@@ -4,6 +4,7 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at the commit in third_party/ggml/VERSION.txt;
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
+#include "strata/kernels/launch_fail.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/kacq.cuh"   // [claude] q4aql: STRATA_KACQ (in-kernel acquire, selected geometries)
 #include "strata/core/sm75_series.hpp"
@@ -12,6 +13,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "s26_tsum.cuh"
+#include "prod.cuh"               // Prod: a call's result, added with one written-out fused multiply-add
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -37,7 +39,7 @@ namespace {
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { strata::kernels::launch_failed("%s: %s\n", what, cudaGetErrorString(e)); }
 }
 
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
@@ -54,7 +56,7 @@ __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     return s * 0x01010101;
 }
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(STRATA_HIP_GFX906) || (defined(__HIPCC__) && __has_include("strata/core/geometry_selected.hpp"))   // [claude 12-24] gfx1100 too: 13 instructions for 8 values, was about 40
     // AMD: llama.cpp's HIP lookup (vecdotq.cuh) - v_perm_b32 takes 3-bit byte indices, so the low and high halves
     // of the table are looked up and the index MSB picks between them: 4 perms per 8 values.
     const uint32_t* v32 = reinterpret_cast<const uint32_t*>(table);
@@ -82,7 +84,7 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
 #define ggml_cuda_dp4a(a, b, c) STRATA_DP4A((a), (b), (c))
 
 // ---------------------------------------------------------------- the dot products (vecdotq.cuh)
-__device__ __forceinline__ float vec_dot_q2_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ Prod vec_dot_q2_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q2_0* bq2_0 = (const block_q2_0*) vbq + kbx;
     const float d2 = bq2_0->d;
@@ -102,10 +104,10 @@ __device__ __forceinline__ float vec_dot_q2_0_q8_1(const void* __restrict__ vbq,
         sumi = ggml_cuda_dp4a(v, qy, sumi);
     }
     const float d8 = __low2float(bq8_1_chunk->ds);
-    return d2 * d8 * sumi;
+    return Prod{d2 * d8, (float) sumi};
 }
 
-__device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ Prod vec_dot_iq2_xxs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                       const int& kbx, const int& iqs) {
     const block_iq2_xxs* bq2 = (const block_iq2_xxs*) vbq + kbx;
     const int q2 = get_int_b2(bq2->qs, iqs);
@@ -128,10 +130,10 @@ __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restrict__ v
     const int ls = aux32 >> 27 | 1;
     sumi = sumi * ls / 8;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
-    return d * sumi;
+    return Prod{d, (float) sumi};
 }
 
-__device__ __forceinline__ float vec_dot_iq2_xs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ Prod vec_dot_iq2_xs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                      const int& kbx, const int& iqs) {
     const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
     const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
@@ -159,10 +161,10 @@ __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(const void* __restrict__ vb
     }
     const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
-    return d * sumi;
+    return Prod{d, (float) sumi};
 }
 
-__device__ __forceinline__ float vec_dot_iq2_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ Prod vec_dot_iq2_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
     const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
     const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
@@ -192,10 +194,10 @@ __device__ __forceinline__ float vec_dot_iq2_s_q8_1(const void* __restrict__ vbq
     }
     const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
-    return d * sumi;
+    return Prod{d, (float) sumi};
 }
 
-__device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ Prod vec_dot_iq3_xxs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                       const int& kbx, const int& iqs) {
     const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
     const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
@@ -218,10 +220,10 @@ __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const void* __restrict__ v
     const int ls = aux32 >> 28;
     sumi = (ls * sumi + sumi / 2) / 2;
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
-    return d * sumi;
+    return Prod{d, (float) sumi};
 }
 
-__device__ __forceinline__ float vec_dot_iq3_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ Prod vec_dot_iq3_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
     const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
     const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
@@ -245,10 +247,10 @@ __device__ __forceinline__ float vec_dot_iq3_s_q8_1(const void* __restrict__ vbq
     }
     sumi *= 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
-    return d * sumi;
+    return Prod{d, (float) sumi};
 }
 
-__device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ Prod vec_dot_iq1_m_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
     const block_iq1_m* bq1 = (const block_iq1_m*) vbq + kbx;
     const int qs_packed = get_int_b4(bq1->qs, iqs);
@@ -278,10 +280,10 @@ __device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq
     const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
     const int sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
     const int sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
-    return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
+    return Prod{d, ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1)};
 }
 
-__device__ __forceinline__ float vec_dot_iq4_nl_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ Prod vec_dot_iq4_nl_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                      const int& kbx, const int& iqs) {
     const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
     const int* q8 = (const int*) bq8_1->qs + iqs;
@@ -294,13 +296,13 @@ __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(const void* __restrict__ vb
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
     const float d = __half2float(bq4->d) * __low2float(bq8_1->ds);
-    return d * sumi;
+    return Prod{d, (float) sumi};
 }
 
 // IQ4_XS: 256 values as 8 sub-blocks of 32 (6-bit scale each); one call covers one sub-block (iqs = 4 * sub-block),
 // and `bq8_1` is the super-block's first q8_1 block, so the call's activation is bq8_1[iqs / 4].  The GSQ-RCO IQ3_S
 // file keeps one layer's routed gate/up experts in this format.
-__device__ __forceinline__ float vec_dot_iq4_xs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ Prod vec_dot_iq4_xs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                      const int& kbx, const int& iqs) {
     const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
     int sumi = 0;
@@ -316,7 +318,7 @@ __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(const void* __restrict__ vb
     const int ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
     sumi *= ls - 32;
     const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs / 4].ds);
-    return d * sumi;
+    return Prod{d, (float) sumi};
 }
 
 // ---------------------------------------------------------------- Unsloth's UD-Q4_K_XL experts
@@ -336,11 +338,11 @@ __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(const int* __restri
         const int v1i = (v[1] >> (4 * i)) & 0x0F0F0F0F;
         const int dot1 = ggml_cuda_dp4a(v1i, u[2 * i + 1], ggml_cuda_dp4a(v0i, u[2 * i + 0], 0));
         const int dot2 = ggml_cuda_dp4a(0x01010101, u[2 * i + 1], ggml_cuda_dp4a(0x01010101, u[2 * i + 0], 0));
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);   // the min times the sum of the QUANTIZED activations
+        sumf_d = __fmaf_rn(d8[i], (float) (dot1 * sc[i]), sumf_d);
+        sumf_m = __fmaf_rn(d8[i], (float) (dot2 * m[i]), sumf_m);   // the min times the sum of the QUANTIZED activations
     }
     const float2 dm4f = __half22float2(dm4);
-    return dm4f.x * sumf_d - dm4f.y * sumf_m;
+    return __fmaf_rn(dm4f.x, sumf_d, -(dm4f.y * sumf_m));
 }
 __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(const int* __restrict__ vl, const int* __restrict__ vh,
                                                              const int* __restrict__ u, const uint8_t* __restrict__ sc,
@@ -358,11 +360,11 @@ __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(const int* __restri
         const int v1i = vl1i | vh1i;
         const int dot1 = ggml_cuda_dp4a(v0i, u[2 * i + 0], ggml_cuda_dp4a(v1i, u[2 * i + 1], 0));
         const int dot2 = ggml_cuda_dp4a(0x01010101, u[2 * i + 0], ggml_cuda_dp4a(0x01010101, u[2 * i + 1], 0));
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d = __fmaf_rn(d8[i], (float) (dot1 * sc[i]), sumf_d);
+        sumf_m = __fmaf_rn(d8[i], (float) (dot2 * m[i]), sumf_m);
     }
     const float2 dm5f = __half22float2(dm5);
-    return dm5f.x * sumf_d - dm5f.y * sumf_m;
+    return __fmaf_rn(dm5f.x, sumf_d, -(dm5f.y * sumf_m));
 }
 // the 6-bit scales and mins of the 32-value group pair bq8_offset / 2, branchless (llama.cpp; shared by Q4_K, Q5_K)
 __device__ __forceinline__ void k_scale_min(const uint8_t* scales8, int bq8_offset, uint16_t aux[2]) {
@@ -376,7 +378,7 @@ __device__ __forceinline__ void k_scale_min(const uint8_t* scales8, int bq8_offs
     aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
     aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
 }
-__device__ __forceinline__ float vec_dot_q4_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ auto vec_dot_q4_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q4_K* bq4_K = (const block_q4_K*) vbq + kbx;
     int v[2];
@@ -400,7 +402,7 @@ __device__ __forceinline__ float vec_dot_q4_K_q8_1(const void* __restrict__ vbq,
     }
     return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8);
 }
-__device__ __forceinline__ float vec_dot_q5_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ auto vec_dot_q5_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q5_K* bq5_K = (const block_q5_K*) vbq + kbx;
     int vl[2];
@@ -436,7 +438,7 @@ __device__ __forceinline__ float vec_dot_q5_K_q8_1(const void* __restrict__ vbq,
 // Q5_0: llama.cpp's integer chain verbatim (vecdotq.cuh vec_dot_q5_0_q8_1_impl) -- symmetric (one delta, no
 // learned min), so unlike Q5_1 there is no min-term rounding choice to make: the constant -16 per-weight offset
 // is accounted for via the q8_1 block's `ds.y` (sum of the ORIGINAL activations), exactly as upstream.
-__device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ Prod vec_dot_q5_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q5_0* bq5_0 = (const block_q5_0*) vbq + kbx;
     int sumi = 0;
@@ -461,7 +463,7 @@ __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq,
     const float d5 = __half2float(bq5_0->d);
     const float d8 = __low2float(bq8_1->ds);
     const float s8 = __high2float(bq8_1->ds);
-    return d5 * (sumi * d8 - (16.0f * VDR_Q5_0 / QI5_0) * s8);
+    return Prod{d5, sumi * d8 - (16.0f * VDR_Q5_0 / QI5_0) * s8};
 }
 // Q4_0 (plain llama-quantize Q4_0 files, e.g. bartowski's: gate/up and most down projections): the codes are centred
 // (q - 8 as signed bytes) before the dot, the exact integer form ggml-cpu's q4_0 x q8_0 dot uses, rather than
@@ -475,7 +477,7 @@ __device__ __forceinline__ int q4_0_centred(const int v) {
     const uint32_t b = (uint32_t) v ^ 0x08080808u;   // per byte: 0..15 -> (q - 8) as a 4-bit two's complement value
     return (int) (b | ((b & 0x08080808u) * 0x1Eu));  // sign-extend each nibble into its byte (0x08 * 0x1E = 0xF0)
 }
-__device__ __forceinline__ float vec_dot_q4_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ Prod vec_dot_q4_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q4_0* bq4 = (const block_q4_0*) vbq + kbx;
     int sumi = 0;
@@ -485,7 +487,7 @@ __device__ __forceinline__ float vec_dot_q4_0_q8_1(const void* __restrict__ vbq,
         sumi = ggml_cuda_dp4a(q4_0_centred((v >> 0) & 0x0F0F0F0F), get_int_b4(bq8_1->qs, iqs + i), sumi);
         sumi = ggml_cuda_dp4a(q4_0_centred((v >> 4) & 0x0F0F0F0F), get_int_b4(bq8_1->qs, iqs + i + QI4_0), sumi);
     }
-    return __half2float(bq4->d) * __low2float(bq8_1->ds) * sumi;
+    return Prod{__half2float(bq4->d) * __low2float(bq8_1->ds), (float) sumi};
 }
 // Q4_1 (llama-quantize puts it on a few down projections of its Q4_0 files): the Q5_1 chain above without the fifth
 // bit, the same min-term choice (the activations' own int8 codes): sumi * (d4 * d8) + sumu * (m4 * d8).
@@ -535,7 +537,7 @@ __device__ __forceinline__ float vec_dot_q5_1_q8_1(const void* __restrict__ vbq,
 // Q6_K: llama.cpp's integer chain verbatim (vecdotq.cuh vec_dot_q6_K_q8_1_impl_mmvq / vec_dot_q6_K_q8_1) -- signed
 // per-16-element scales, the -32 offset folded into the per-byte value, the q8_1 block's ds.low for the scales,
 // upstream exactly as pulled (no min-term choice exists: Q6_K has no learned min).
-__device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(const int vl, const int vh, const int* __restrict__ u,
+__device__ __forceinline__ Prod vec_dot_q6_K_q8_1_impl_mmvq(const int vl, const int vh, const int* __restrict__ u,
                                                              const int8_t* __restrict__ scales, const float d,
                                                              const float* __restrict__ d8) {
     float sumf = 0.0f;
@@ -545,11 +547,11 @@ __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(const int vl, const
         const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
         const int vi = __vsubss4(vil | vih, 0x20202020);   // vi = (vil | vih) - 32
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        sumf = __fmaf_rn(d8[i], (float) (STRATA_DP4A(vi, u[i], 0) * sc), sumf);
     }
-    return d * sumf;
+    return Prod{d, sumf};
 }
-__device__ __forceinline__ float vec_dot_q6_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ auto vec_dot_q6_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q6_K* bq6_K = (const block_q6_K*) vbq + kbx;
     const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
@@ -567,7 +569,7 @@ __device__ __forceinline__ float vec_dot_q6_K_q8_1(const void* __restrict__ vbq,
     }
     return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, __half2float(bq6_K->d), d8);
 }
-__device__ __forceinline__ float vec_dot_q8_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ Prod vec_dot_q8_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q8_0* bq8_0 = (const block_q8_0*) vbq + kbx;
     int sumi = 0;
@@ -575,7 +577,7 @@ __device__ __forceinline__ float vec_dot_q8_0_q8_1(const void* __restrict__ vbq,
     for (int i = 0; i < VDR_Q8_0; ++i)
         sumi = ggml_cuda_dp4a(get_int_b2(bq8_0->qs, iqs + i), get_int_b4(bq8_1->qs, iqs + i), sumi);
     const float d8_0 = __half2float(bq8_0->d), d8_1 = __low2float(bq8_1->ds);
-    return d8_0 * d8_1 * ((float) sumi);
+    return Prod{d8_0 * d8_1, (float) sumi};
 }
 // NVFP4 (ModelOpt): 64 values = 4 sub-blocks of 16, one UE4M3 scale each, E2M1 codes split-half like Q4_0.
 // kvalues_fp4 holds the E2M1 values doubled (0, 1, 2, 3, 4, 6, 8, 12), so the scale is halved here - exactly
@@ -605,7 +607,7 @@ __device__ __forceinline__ float vec_dot_nvfp4_q8_1(const void* __restrict__ vbq
         sumi = ggml_cuda_dp4a(v0.y, get_int_b4(bq8->qs, i8 + 2), sumi);
         sumi = ggml_cuda_dp4a(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi);
         sumi = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
-        sum += ue4m3_to_f32_half(bq4->d[is]) * __low2float(bq8->ds) * (float) sumi;
+        sum = __fmaf_rn(ue4m3_to_f32_half(bq4->d[is]) * __low2float(bq8->ds), (float) sumi, sum);
     }
     return sum;
 }
@@ -702,17 +704,17 @@ __device__ __forceinline__ TqLane tq_load(const void* __restrict__ vbq, int kbx,
     r.d = tq_h2f(STRATA_TQ_LD16(&b->d));
     return r;
 }
-__device__ __forceinline__ float tq_apply(const TqLane& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+__device__ __forceinline__ Prod tq_apply(const TqLane& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
     const int l = iqs / 4;
     const block_q8_1* b8 = bq8_1 + l / 2;
     const int* q8 = (const int*) b8->qs + 4 * (l & 1);
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) sumi = ggml_cuda_dp4a(r.q[i], q8[i], sumi);
-    return r.d * (__low2float(b8->ds) * TQ_LUT_I8_SCALE) * (float) sumi;
+    return Prod{r.d * (__low2float(b8->ds) * TQ_LUT_I8_SCALE), (float) sumi};
 }
 template<int TY>
-__device__ __forceinline__ float vec_dot_tq_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+__device__ __forceinline__ auto vec_dot_tq_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                  const int& kbx, const int& iqs) {
     return tq_apply(tq_load<TY>(vbq, kbx, iqs), bq8_1, iqs);
 }
@@ -721,46 +723,46 @@ __device__ __forceinline__ float vec_dot_tq_q8_1(const void* __restrict__ vbq, c
 // qk = values per block, ipb = dot calls per block (qi / vdr), step = the iqs stride between calls.
 template<int TY> struct Fmt;
 template<> struct Fmt<16> { static constexpr int qk = 256, ipb = 8, step = 2;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_xxs_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_xxs_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<17> { static constexpr int qk = 256, ipb = 8, step = 2;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_xs_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_xs_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<18> { static constexpr int qk = 256, ipb = 8, step = 2;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq3_xxs_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq3_xxs_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<20> { static constexpr int qk = 32, ipb = 2, step = 2;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_nl_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_nl_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<21> { static constexpr int qk = 256, ipb = 8, step = 2;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq3_s_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq3_s_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<23> { static constexpr int qk = 256, ipb = 8, step = 4;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_xs_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_xs_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<22> { static constexpr int qk = 256, ipb = 8, step = 2;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_s_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_s_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<29> { static constexpr int qk = 256, ipb = 8, step = 1;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_m_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_m_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_0_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_0_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<12> { static constexpr int qk = 256, ipb = QI4_K / VDR_Q4_K, step = VDR_Q4_K;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_K_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<13> { static constexpr int qk = 256, ipb = QI5_K / VDR_Q5_K, step = VDR_Q5_K;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_K_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<14> { static constexpr int qk = 256, ipb = QI6_K / VDR_Q6_K, step = VDR_Q6_K;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q6_K_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q6_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<7> { static constexpr int qk = 32, ipb = QI5_1 / VDR_Q5_1, step = VDR_Q5_1;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_1_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_1_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<2> { static constexpr int qk = 32, ipb = QI4_0 / VDR_Q4_0, step = VDR_Q4_0;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_0_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_0_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<3> { static constexpr int qk = 32, ipb = QI4_1 / VDR_Q4_1, step = VDR_Q4_1;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_1_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_1_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<6> { static constexpr int qk = 32, ipb = QI5_0 / VDR_Q5_0, step = VDR_Q5_0;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_0_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_0_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<8> { static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0, step = VDR_Q8_0;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q8_0_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q8_0_q8_1(v, y, kbx, iqs); } };
 // APR trellis types: 8 lanes of 4 steps per 128-value block, iqs = 4 * lane
 template<> struct Fmt<144> { static constexpr int qk = 128, ipb = 8, step = 4;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<144>(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<144>(v, y, kbx, iqs); } };
 template<> struct Fmt<145> { static constexpr int qk = 128, ipb = 8, step = 4;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<145>(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<145>(v, y, kbx, iqs); } };
 template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<146>(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<146>(v, y, kbx, iqs); } };
 
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
@@ -782,7 +784,7 @@ template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
 #endif
 #define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146)
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
+    __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -865,29 +867,29 @@ template<> struct Split<16> {   // IQ2_XXS
         r.dw = __half2float(bq2->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static Prod apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi);
         sumi = sumi * r.ls / 8;
         const float d = r.dw * __low2float(bq8_1[iqs / 2].ds);
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
     // `apply` with the q8_1 block already in registers: u = its 8 words, d8 = __low2float(ds).  Same operations in
     // the same order (the EXPDEC kernels, see expdec below).
-    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+    __device__ static Prod apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
         sumi = sumi * r.ls / 8;
         const float d = r.dw * d8;
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 // IQ2_XS and IQ2_S share the apply: two half sums, two 4-bit scales
 struct SplitLs2 {
     struct W { int g[8]; int ls0, ls1; float dw; };
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static Prod apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         int sumi0 = 0, sumi1 = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) sumi0 = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi0);
@@ -895,9 +897,9 @@ struct SplitLs2 {
         for (int j = 4; j < 8; ++j) sumi1 = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi1);
         const int sumi = (sumi0 * r.ls0 + sumi1 * r.ls1 + (sumi0 + sumi1) / 2) / 4;
         const float d = r.dw * __low2float(bq8_1[iqs / 2].ds);
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
-    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+    __device__ static Prod apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi0 = 0, sumi1 = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) sumi0 = ggml_cuda_dp4a(r.g[j], u[j], sumi0);
@@ -905,7 +907,7 @@ struct SplitLs2 {
         for (int j = 4; j < 8; ++j) sumi1 = ggml_cuda_dp4a(r.g[j], u[j], sumi1);
         const int sumi = (sumi0 * r.ls0 + sumi1 * r.ls1 + (sumi0 + sumi1) / 2) / 4;
         const float d = r.dw * d8;
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 template<> inline constexpr bool kSplit<17> = true;
@@ -995,21 +997,21 @@ template<> struct Split<18> {   // IQ3_XXS
         r.dw = __half2float(bq3->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static Prod apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi);
         sumi = (r.ls * sumi + sumi / 2) / 2;
         const float d = r.dw * __low2float(bq8_1[iqs / 2].ds);
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
-    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+    __device__ static Prod apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
         sumi = (r.ls * sumi + sumi / 2) / 2;
         const float d = r.dw * d8;
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 template<> inline constexpr bool kSplit<21> = true;
@@ -1046,21 +1048,21 @@ template<> struct Split<21> {   // IQ3_S
         r.dw = __half2float(bq3->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static Prod apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi);
         sumi *= r.ls;
         const float d = r.dw * __low2float(bq8_1[iqs / 2].ds);
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
-    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+    __device__ static Prod apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
         sumi *= r.ls;
         const float d = r.dw * d8;
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 template<> inline constexpr bool kSplit<29> = true;
@@ -1092,7 +1094,7 @@ template<> struct Split<29> {   // IQ1_M
         r.sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static Prod apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         int sumi[2] = {0, 0};
         float sumf[2] = {0.0f, 0.0f};
 #pragma unroll
@@ -1107,7 +1109,7 @@ template<> struct Split<29> {   // IQ1_M
             sumf[l0 / 4] += r.delta[l0 / 2] * sumy;
         }
         const float d = r.dw * __low2float(bq8_1[iqs].ds);
-        return d * ((sumi[0] + sumf[0]) * r.sc0 + (sumi[1] + sumf[1]) * r.sc1);
+        return Prod{d, ((sumi[0] + sumf[0]) * r.sc0 + (sumi[1] + sumf[1]) * r.sc1)};
     }
 };
 template<> inline constexpr bool kSplit<20> = true;
@@ -1122,7 +1124,7 @@ template<> struct Split<20> {   // IQ4_NL
         r.dw = __half2float(bq4->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static Prod apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         const int* q8 = (const int*) bq8_1->qs + iqs;
         int sumi = 0;
 #pragma unroll
@@ -1131,17 +1133,17 @@ template<> struct Split<20> {   // IQ4_NL
             sumi = ggml_cuda_dp4a(r.v[l].y, q8[l + 4], sumi);
         }
         const float d = r.dw * __low2float(bq8_1->ds);
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
     // `apply` with the block's words in registers: p0 = words iqs, iqs + 1; p1 = words iqs + 4, iqs + 5; d8 = __low2float(ds)
-    __device__ static float apply_u(const W& r, int2 p0, int2 p1, float d8) {
+    __device__ static Prod apply_u(const W& r, int2 p0, int2 p1, float d8) {
         int sumi = 0;
         sumi = ggml_cuda_dp4a(r.v[0].x, p0.x, sumi);
         sumi = ggml_cuda_dp4a(r.v[0].y, p1.x, sumi);
         sumi = ggml_cuda_dp4a(r.v[1].x, p0.y, sumi);
         sumi = ggml_cuda_dp4a(r.v[1].y, p1.y, sumi);
         const float d = r.dw * d8;
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 template<> inline constexpr bool kSplit<23> = true;
@@ -1157,7 +1159,7 @@ template<> struct Split<23> {   // IQ4_XS
         r.dw = __half2float(bq4->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static Prod apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1168,7 +1170,7 @@ template<> struct Split<23> {   // IQ4_XS
         }
         sumi *= r.ls - 32;
         const float d = r.dw * __low2float(bq8_1[iqs / 4].ds);
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 template<> inline constexpr bool kSplit<42> = true;
@@ -1190,7 +1192,7 @@ template<> struct Split<42> {   // Q2_0
         }
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static Prod apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         const block_q8_1* bq8_1_chunk = bq8_1 + iqs;
         int sumi = 0;
 #pragma unroll
@@ -1201,17 +1203,17 @@ template<> struct Split<42> {   // Q2_0
             sumi = ggml_cuda_dp4a(v, r.qy[j], sumi);
         }
         const float d8 = __low2float(bq8_1_chunk->ds);
-        return r.d2 * d8 * sumi;
+        return Prod{r.d2 * d8, (float) sumi};
     }
     // `apply` with the q8_1 block (2 kbx + iqs) in registers: u = its 8 words, d8 = __low2float(ds)
-    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+    __device__ static Prod apply_u(const W& r, const int (&u)[8], float d8) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             sumi = ggml_cuda_dp4a(u[j * 2 + 0], r.qx[j], sumi);
             sumi = ggml_cuda_dp4a(u[j * 2 + 1], r.qy[j], sumi);
         }
-        return r.d2 * d8 * sumi;
+        return Prod{r.d2 * d8, (float) sumi};
     }
 };
 template<int TY> struct S27;
@@ -1228,7 +1230,7 @@ template<> struct S27<12> {   // Q4_K
         r.dm = b->dm;
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static auto apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
         int u[2 * QR4_K];
         float d8[QR4_K];
@@ -1261,7 +1263,7 @@ template<> struct S27<13> {   // Q5_K
         r.dm = b->dm;
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static auto apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
         int u[2 * QR5_K];
         float d8[QR5_K];
@@ -1325,12 +1327,12 @@ template<> struct S27<8> {   // Q8_0
         r.d = __half2float(b->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static Prod apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int i = 0; i < VDR_Q8_0; ++i) sumi = ggml_cuda_dp4a(r.q[i], get_int_b4(bq8_1->qs, iqs + i), sumi);
         const float d8_1 = __low2float(bq8_1->ds);
-        return r.d * d8_1 * ((float) sumi);
+        return Prod{r.d * d8_1, (float) sumi};
     }
 };
 // K-quants and Q5_1 / Q8_0 (UD-Q4_K_XL): the S27 load / apply (below the same file used them first for the V2K
@@ -1376,7 +1378,7 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1's two 16-value sub-
             sumi = ggml_cuda_dp4a(r.v0[i].y, get_int_b4(bq8->qs, i8 + 2), sumi);
             sumi = ggml_cuda_dp4a(r.v1[i].x, get_int_b4(bq8->qs, i8 + 1), sumi);
             sumi = ggml_cuda_dp4a(r.v1[i].y, get_int_b4(bq8->qs, i8 + 3), sumi);
-            sum += r.sc[i] * __low2float(bq8->ds) * (float) sumi;
+            sum = __fmaf_rn(r.sc[i] * __low2float(bq8->ds), (float) sumi, sum);
         }
         return sum;
     }
@@ -1391,7 +1393,7 @@ template<int TY> struct SplitTq {
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         return tq_load<TY, STAGE_GRID>(vbq, kbx, iqs, (const uint16_t*) s_grid);
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) { return tq_apply(r, bq8_1, iqs); }
+    __device__ static auto apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) { return tq_apply(r, bq8_1, iqs); }
 };
 template<> struct Split<144> : SplitTq<144> {};
 template<> struct Split<145> : SplitTq<145> {};
@@ -2533,7 +2535,7 @@ __device__ __forceinline__ void ed_d20_rows(const uint8_t* const* wr, const int2
                                             const float* __restrict__ s_ds, int t, float (&s)[R][NC]) {
     using F = Fmt<20>;
     using S = Split<20>;
-    auto term = [&](int k, int r, int c, const typename S::W& w) -> float {
+    auto term = [&](int k, int r, int c, const typename S::W& w) {
         const int kbx = k / F::ipb, par = k & 1;
         const int2 p0 = s_p[(c * ED_HB + kbx) * 4 + par], p1 = s_p[(c * ED_HB + kbx) * 4 + 2 + par];
         return S::apply_u(w, p0, p1, s_ds[c * ED_HB + kbx]);
@@ -3443,7 +3445,7 @@ template<bool NT> struct S26Split<21, NT> {   // IQ3_S: Split<21>::load with the
         r.dw = ldhalf<NT>(&bq3->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ b, int iqs) { return Split<21>::apply(r, b, iqs); }
+    __device__ static auto apply(const W& r, const block_q8_1* __restrict__ b, int iqs) { return Split<21>::apply(r, b, iqs); }
 };
 template<bool NT> struct S26Split<20, NT> {   // IQ4_NL
     using W = Split<20>::W;
@@ -3455,7 +3457,7 @@ template<bool NT> struct S26Split<20, NT> {   // IQ4_NL
         r.dw = ldhalf<NT>(&bq4->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ b, int iqs) { return Split<20>::apply(r, b, iqs); }
+    __device__ static auto apply(const W& r, const block_q8_1* __restrict__ b, int iqs) { return Split<20>::apply(r, b, iqs); }
 };
 
 // S26 v13+: v6 (4 interleaved rows per warp) with the IQ3_S grid table (LT) and / or the chunk's activation rows (LX)
@@ -3958,7 +3960,7 @@ template<> struct S27<14> {   // Q6_K: vec_dot_q6_K_q8_1 split (the same impl, t
         r.d = __half2float(b->d);
         return r;
     }
-    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static auto apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
         int u[QR6_K];
         float d8[QR6_K];
@@ -4286,13 +4288,13 @@ template<> struct Q4xS<23> {
     __device__ static W load(const void* __restrict__ v, int kbx, int iqs) { return Split<23>::load<false>(v, kbx, iqs); }
 };
 template<int TY, bool MUL24> struct Q4xOp {
-    __device__ static float apply(const typename S27<TY>::W& r, const block_q8_1* __restrict__ b, int iqs) { return S27<TY>::apply(r, b, iqs); }
+    __device__ static auto apply(const typename S27<TY>::W& r, const block_q8_1* __restrict__ b, int iqs) { return S27<TY>::apply(r, b, iqs); }
 };
 template<> struct Q4xOp<23, false> {
-    __device__ static float apply(const Split<23>::W& r, const block_q8_1* __restrict__ b, int iqs) { return Split<23>::apply(r, b, iqs); }
+    __device__ static auto apply(const Split<23>::W& r, const block_q8_1* __restrict__ b, int iqs) { return Split<23>::apply(r, b, iqs); }
 };
 template<> struct Q4xOp<23, true> {   // IQ4_XS: Split<23>::apply (|sumi| <= 8 x 127 x 127, ls - 32 in [-32, 31])
-    __device__ static float apply(const Split<23>::W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static Prod apply(const Split<23>::W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -4303,7 +4305,7 @@ template<> struct Q4xOp<23, true> {   // IQ4_XS: Split<23>::apply (|sumi| <= 8 x
         }
         sumi = __mul24(sumi, r.ls - 32);
         const float d = r.dw * __low2float(bq8_1[iqs / 4].ds);
-        return d * sumi;
+        return Prod{d, (float) sumi};
     }
 };
 template<> struct Q4xOp<12, true> {   // Q4_K: vec_dot_q4_K_q8_1_impl_vmmq
@@ -4323,11 +4325,11 @@ template<> struct Q4xOp<12, true> {   // Q4_K: vec_dot_q4_K_q8_1_impl_vmmq
             const int v1i = (r.v[1] >> (4 * i)) & 0x0F0F0F0F;
             const int dot1 = ggml_cuda_dp4a(v1i, u1, ggml_cuda_dp4a(v0i, u0, 0));
             const int dot2 = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, 0));
-            sumf_d += d8 * __mul24(dot1, (int) sc[i]);
-            sumf_m += d8 * __mul24(dot2, (int) m[i]);
+            sumf_d = __fmaf_rn(d8, (float) __mul24(dot1, (int) sc[i]), sumf_d);
+            sumf_m = __fmaf_rn(d8, (float) __mul24(dot2, (int) m[i]), sumf_m);
         }
         const float2 dm4f = __half22float2(r.dm);
-        return dm4f.x * sumf_d - dm4f.y * sumf_m;
+        return __fmaf_rn(dm4f.x, sumf_d, -(dm4f.y * sumf_m));
     }
 };
 template<> struct Q4xOp<13, true> {   // Q5_K: vec_dot_q5_K_q8_1_impl_vmmq
@@ -4351,15 +4353,15 @@ template<> struct Q4xOp<13, true> {   // Q5_K: vec_dot_q5_K_q8_1_impl_vmmq
             const int v1i = vl1i | vh1i;
             const int dot1 = ggml_cuda_dp4a(v0i, u0, ggml_cuda_dp4a(v1i, u1, 0));
             const int dot2 = ggml_cuda_dp4a(0x01010101, u0, ggml_cuda_dp4a(0x01010101, u1, 0));
-            sumf_d += d8 * __mul24(dot1, (int) sc[i]);
-            sumf_m += d8 * __mul24(dot2, (int) m[i]);
+            sumf_d = __fmaf_rn(d8, (float) __mul24(dot1, (int) sc[i]), sumf_d);
+            sumf_m = __fmaf_rn(d8, (float) __mul24(dot2, (int) m[i]), sumf_m);
         }
         const float2 dm5f = __half22float2(r.dm);
-        return dm5f.x * sumf_d - dm5f.y * sumf_m;
+        return __fmaf_rn(dm5f.x, sumf_d, -(dm5f.y * sumf_m));
     }
 };
 template<> struct Q4xOp<14, true> {   // Q6_K: vec_dot_q6_K_q8_1_impl_mmvq
-    __device__ static float apply(const S27<14>::W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static Prod apply(const S27<14>::W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
         float sumf = 0.0f;
 #pragma unroll
@@ -4370,9 +4372,9 @@ template<> struct Q4xOp<14, true> {   // Q6_K: vec_dot_q6_K_q8_1_impl_mmvq
             const int vil = (r.vl >> (4 * i)) & 0x0F0F0F0F;
             const int vih = ((r.vh >> (4 * i)) << 4) & 0x30303030;
             const int vi = __vsubss4(vil | vih, 0x20202020);
-            sumf += d8 * __mul24(STRATA_DP4A(vi, u, 0), sc);
+            sumf = __fmaf_rn(d8, (float) __mul24(STRATA_DP4A(vi, u, 0), sc), sumf);
         }
-        return r.d * sumf;
+        return Prod{r.d, sumf};
     }
 };
 template<int TY, int RPW, int KP, int NC>
@@ -4385,7 +4387,9 @@ __device__ __forceinline__ void q4x_acc(const typename Q4xS<TY>::W (&w)[KP][RPW]
 #pragma unroll
         for (int q = 0; q < RPW; ++q)
 #pragma unroll
-            for (int c = 0; c < NC; ++c) s[q][c] += Q4xOp<TY, true>::apply(w[i][q], xs + off[c] + kbx * (F::qk / 32), iqs);
+            for (int c = 0; c < NC; ++c) {
+                s[q][c] += Q4xOp<TY, true>::apply(w[i][q], xs + off[c] + kbx * (F::qk / 32), iqs);
+            }
     }
 }
 template<int TY, int RPW, int KP>
@@ -4563,6 +4567,17 @@ __device__ __forceinline__ void q4x_down_tile(const int g, const int bx, block_q
 }
 
 constexpr unsigned Q4F_WV = 32;
+// [claude 12-23] IQ4_XS gate/up on the q4x tile too (exact with Q4xOp<23, true>::add); the Flash-Next build keeps q4f_gu_rows
+// Before that lookup: 1-11 % faster alone (harness exp_card3), slower in the engine in both pairs (iqt52: C4 -1.4 %, C8 -0.7 %, C16 -0.2 %)
+// [claude 12-24] the default since get_int_from_table_16 is 13 instructions: 3-5 us a layer faster at 44 experts (harness exp_fix), same bits
+#ifndef STRATA_Q4F_IQ_TILE
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_Q4F_IQ_TILE 1
+#else
+#define STRATA_Q4F_IQ_TILE 0
+#endif
+#endif
+constexpr bool Q4F_IQ_TILE = STRATA_Q4F_IQ_TILE != 0;
 // The scheduler's atomics come from the whole wave 0 (never under if (threadIdx.x == 0) in this persistent loop:
 // gfx1100 / clang 22 may thread the other lanes past lane 0's atomic).  Every lane adds 1 (a uniform value: the
 // atomic optimizer issues one add of popcount(exec) with no per-lane scan, which cost ~0.3 us an atomic), so the
@@ -4581,7 +4596,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE > 
         float* __restrict__ out, Q4fCtr* __restrict__ c) { STRATA_KACQ_IF(TG == 12);   // [claude] q4aql: the other tilings keep the packet acquire (+2.0..2.5 us in-kernel)
     __shared__ block_q8_1 s_b[GRP_NC * S26_XMAX];
     __shared__ int s_t, s_last;
-    constexpr bool QG = V > 0 && TG != 23, QD = V > 0;   // the q4x gate/up and down bodies
+    constexpr bool QG = V > 0 && (TG != 23 || Q4F_IQ_TILE), QD = V > 0;   // the q4x gate/up and down bodies
     const int G = *n_groups;
     const int ngu = (int) (2 * L.n_ff / (GU_ROWS * (TG == 23 && !QG ? Q4F_SLABS : RG))), nd = (int) (L.n_embd / (8 * RD));
     const int tot_gu = G * ngu, tot = tot_gu + G * nd;
@@ -4685,7 +4700,7 @@ bool q4f_launch_v(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t 
                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                   const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
     // V 2: gate/up 2 rows a warp (16 a tile) double-buffered; q4x: the Q5_K down at 8 rows a warp spills
-    constexpr bool QG = V > 0 && TG != 23;   // as in q4f_kernel
+    constexpr bool QG = V > 0 && (TG != 23 || Q4F_IQ_TILE);   // as in q4f_kernel
     constexpr int RG = V == 2 && QG ? 2 : 4, RD = TD == 13 && V == 0 ? 8 : 4;
     if (cap_groups > Q4F_GMAX) return false;
     Q4fCtr* c = q4f_slot(s);
@@ -4733,11 +4748,582 @@ bool q4f_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s,
 }
 #ifndef STRATA_Q4F_MAX_DEFAULT
 #if __has_include("strata/core/geometry_selected.hpp")
-#define STRATA_Q4F_MAX_DEFAULT 128   // [claude 12-15] 16-row multi-stream windows (cap 128) on the one-launch kernel
+#define STRATA_Q4F_MAX_DEFAULT Q4F_GMAX   // [claude 12-23] every window it can hold (32 rows x 8): above 16 rows IQ4_XS + Q4_K fell to the generic kernel (C16 x 1 draft 721 -> 808 tok/s)
 #else
 #define STRATA_Q4F_MAX_DEFAULT 64
 #endif
 #endif
+// [opt/iq3s-7900xtx] Persistent single-launch grouped MoE kernel for IQ3/IQ2/IQ1_M/IQ4_XS-down experts
+// (n_embd=2048, n_ff=512, NK_gu=64, NK_down=16).  Stages codebooks once per persistent CTA, uses pure-VALU
+// bytewise sign negation (valid for all IQ2/IQ3 grids since every table byte is >= 1), and splits each warp
+// into two 16-lane half-warps on Down so all 32 lanes stay active with weights prefetched before the hq wait.
+__device__ __forceinline__ int q4fi_apply_sign4(uint32_t g, uint32_t nib) {
+    const uint32_t bits = __umul24(nib, 0x00204081u) & 0x01010101u;
+    const uint32_t m = (bits << 8) - bits;   // bits has bit 24 set, so cannot use __umul24
+    return (int) ((g ^ m) + bits);
+}
+__device__ __forceinline__ uint32_t q4fi_ksign8(uint32_t v7) {
+    const uint32_t s7 = v7 & 0x7fu;
+    return s7 | ((__popc(s7) & 1u) << 7);
+}
+typedef unsigned int q4fi_u2_t __attribute__((ext_vector_type(2)));
+typedef unsigned int q4fi_u4_t __attribute__((ext_vector_type(4)));
+typedef q4fi_u2_t q4fi_u2a2 __attribute__((aligned(2)));
+typedef q4fi_u2_t q4fi_u2a4 __attribute__((aligned(4)));
+typedef q4fi_u4_t q4fi_u4a4 __attribute__((aligned(4)));
+typedef uint32_t  q4fi_u1a2 __attribute__((aligned(2)));
+
+template<int TY> struct Q4fIqGrid {
+    static constexpr int WORDS = 0;
+    __device__ static void stage(uint32_t*, int) {}
+};
+template<> struct Q4fIqGrid<16> {
+    static constexpr int WORDS = 512;
+    __device__ static void stage(uint32_t* s, int tid) {
+        uint2* d = (uint2*) s; const uint2* src = (const uint2*) iq2xxs_grid;
+        for (int i = tid; i < 256; i += 256) d[i] = src[i];
+    }
+};
+template<> struct Q4fIqGrid<17> {
+    static constexpr int WORDS = 1024;
+    __device__ static void stage(uint32_t* s, int tid) {
+        uint2* d = (uint2*) s; const uint2* src = (const uint2*) iq2xs_grid;
+        for (int i = tid; i < 512; i += 256) d[i] = src[i];
+    }
+};
+template<> struct Q4fIqGrid<18> {
+    static constexpr int WORDS = 256;
+    __device__ static void stage(uint32_t* s, int tid) {
+        for (int i = tid; i < 256; i += 256) s[i] = iq3xxs_grid[i];
+    }
+};
+template<> struct Q4fIqGrid<21> {
+    static constexpr int WORDS = 512;
+    __device__ static void stage(uint32_t* s, int tid) {
+        for (int i = tid; i < 512; i += 256) s[i] = iq3s_grid[i];
+    }
+};
+template<> struct Q4fIqGrid<22> {
+    static constexpr int WORDS = 2048;
+    __device__ static void stage(uint32_t* s, int tid) {
+        uint2* d = (uint2*) s; const uint2* src = (const uint2*) iq2s_grid;
+        for (int i = tid; i < 1024; i += 256) d[i] = src[i];
+    }
+};
+template<> struct Q4fIqGrid<29> {
+    static constexpr int WORDS = 2048;
+    __device__ static void stage(uint32_t* s, int tid) {
+        uint2* d = (uint2*) s; const uint2* src = (const uint2*) iq1s_grid_gpu;
+        for (int i = tid; i < 1024; i += 256) d[i] = src[i];
+    }
+};
+
+template<int TY> struct Q4fIqFmt;
+template<> struct Q4fIqFmt<21> {   // IQ3_S
+    struct Raw { q4fi_u2_t qs_v; uint32_t sg_v; uint8_t qh, sc_b; uint16_t d_bits; };
+    struct W { int g[8]; float dws; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq3_s* bq3 = reinterpret_cast<const block_iq3_s*>(vbq) + kbx;
+        Raw r;
+        r.qs_v   = *reinterpret_cast<const q4fi_u2a2*>(bq3->qs + sb * 8);
+        r.sg_v   = *reinterpret_cast<const q4fi_u1a2*>(bq3->signs + sb * 4);
+        r.qh     = bq3->qh[sb];
+        r.sc_b   = bq3->scales[sb >> 1];
+        r.d_bits = *reinterpret_cast<const uint16_t*>(&bq3->d);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t* __restrict__ s_grid) {
+        const uint8_t* qs = reinterpret_cast<const uint8_t*>(&raw.qs_v);
+        const int qh = (int) raw.qh;
+        const int ls = 1 + 2 * (((int) raw.sc_b >> (4 * (sb & 1))) & 0x0F);
+        W w;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t g0 = s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
+            const uint32_t g1 = s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
+            const uint32_t sb8 = (raw.sg_v >> (4 * l0)) & 0xffu;
+            w.g[l0 + 0] = q4fi_apply_sign4(g0, sb8 & 0xfu);
+            w.g[l0 + 1] = q4fi_apply_sign4(g1, sb8 >> 4);
+        }
+        w.dws = __half2float(__ushort_as_half(raw.d_bits)) * (float) ls;
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
+        return (r.dws * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<18> {   // IQ3_XXS
+    struct Raw { q4fi_u2_t q3_v; uint32_t aux32; uint16_t d_bits; };
+    struct W { int g[8]; int ls; float dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq3_xxs* bq3 = reinterpret_cast<const block_iq3_xxs*>(vbq) + kbx;
+        Raw r;
+        r.q3_v   = *reinterpret_cast<const q4fi_u2a2*>(bq3->qs + sb * 8);
+        r.aux32  = *reinterpret_cast<const q4fi_u1a2*>(bq3->qs + 64 + sb * 4);
+        r.d_bits = *reinterpret_cast<const uint16_t*>(&bq3->d);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int, const uint32_t* __restrict__ s_grid) {
+        const uint8_t* q3 = reinterpret_cast<const uint8_t*>(&raw.q3_v);
+        W w;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t g0 = s_grid[q3[l0 + 0]];
+            const uint32_t g1 = s_grid[q3[l0 + 1]];
+            const uint32_t s8 = q4fi_ksign8(raw.aux32 >> (7 * l0 / 2));
+            w.g[l0 + 0] = q4fi_apply_sign4(g0, s8 & 0xfu);
+            w.g[l0 + 1] = q4fi_apply_sign4(g1, s8 >> 4);
+        }
+        w.ls = (int) (raw.aux32 >> 28);
+        w.dw = __half2float(__ushort_as_half(raw.d_bits));
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
+        sumi = (__mul24(r.ls, sumi) + sumi / 2) / 2;
+        return (r.dw * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<22> {   // IQ2_S
+    struct Raw { uint32_t qs_v, sg_v; uint8_t qh, sc_b; uint16_t d_bits; };
+    struct W { int g[8]; uint8_t sc_b; float dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq2_s* bq2 = reinterpret_cast<const block_iq2_s*>(vbq) + kbx;
+        Raw r;
+        r.qs_v   = *reinterpret_cast<const q4fi_u1a2*>(bq2->qs + sb * 4);
+        r.sg_v   = *reinterpret_cast<const q4fi_u1a2*>(bq2->qs + 32 + sb * 4);
+        r.qh     = bq2->qh[sb];
+        r.sc_b   = bq2->scales[sb];
+        r.d_bits = *reinterpret_cast<const uint16_t*>(&bq2->d);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int, const uint32_t* __restrict__ s_grid) {
+        const uint2* grid_lut = reinterpret_cast<const uint2*>(s_grid);
+        const uint8_t* qs = reinterpret_cast<const uint8_t*>(&raw.qs_v);
+        const int qh = (int) raw.qh;
+        W w;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint2 gp = grid_lut[qs[l0 >> 1] | ((qh << (8 - l0)) & 0x300)];
+            const uint32_t sb8 = (raw.sg_v >> (4 * l0)) & 0xffu;
+            w.g[l0 + 0] = q4fi_apply_sign4(gp.x, sb8 & 0xfu);
+            w.g[l0 + 1] = q4fi_apply_sign4(gp.y, sb8 >> 4);
+        }
+        w.sc_b = raw.sc_b;
+        w.dw = __half2float(__ushort_as_half(raw.d_bits));
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
+        int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sumi0 = ggml_cuda_dp4a(r.g[j], u[j], sumi0);
+#pragma unroll
+        for (int j = 4; j < 8; ++j) sumi1 = ggml_cuda_dp4a(r.g[j], u[j], sumi1);
+        const int sumi = (__mul24(sumi0, (int) (r.sc_b & 0x0F)) + __mul24(sumi1, (int) (r.sc_b >> 4)) + (sumi0 + sumi1) / 2) / 4;
+        return (r.dw * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<16> {   // IQ2_XXS
+    struct Raw { q4fi_u2_t qv; uint16_t d_bits; };
+    struct W { int g[8]; int ls; float dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq2_xxs* bq2 = reinterpret_cast<const block_iq2_xxs*>(vbq) + kbx;
+        Raw r;
+        r.qv     = *reinterpret_cast<const q4fi_u2a2*>(reinterpret_cast<const uint8_t*>(bq2->qs) + sb * 8);
+        r.d_bits = *reinterpret_cast<const uint16_t*>(&bq2->d);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int, const uint32_t* __restrict__ s_grid) {
+        const uint2* grid_lut = reinterpret_cast<const uint2*>(s_grid);
+        const uint32_t q2 = raw.qv.x;
+        const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(&q2);
+        const uint32_t aux32 = raw.qv.y;
+        W w;
+#pragma unroll
+        for (int k0 = 0; k0 < 8; k0 += 2) {
+            const uint2 gp = grid_lut[aux8[k0 >> 1]];
+            const uint32_t s8 = q4fi_ksign8(aux32 >> (7 * k0 / 2));
+            w.g[k0 + 0] = q4fi_apply_sign4(gp.x, s8 & 0xfu);
+            w.g[k0 + 1] = q4fi_apply_sign4(gp.y, s8 >> 4);
+        }
+        w.ls = (int) ((aux32 >> 27) | 1u);
+        w.dw = __half2float(__ushort_as_half(raw.d_bits));
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
+        sumi = __mul24(sumi, r.ls) / 8;
+        return (r.dw * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<17> {   // IQ2_XS
+    struct Raw { q4fi_u2_t qv; uint8_t sc_b; uint16_t d_bits; };
+    struct W { int g[8]; uint8_t sc_b; float dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq2_xs* bq2 = reinterpret_cast<const block_iq2_xs*>(vbq) + kbx;
+        Raw r;
+        r.qv     = *reinterpret_cast<const q4fi_u2a2*>(reinterpret_cast<const uint8_t*>(bq2->qs) + sb * 8);
+        r.sc_b   = bq2->scales[sb];
+        r.d_bits = *reinterpret_cast<const uint16_t*>(&bq2->d);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int, const uint32_t* __restrict__ s_grid) {
+        const uint2* grid_lut = reinterpret_cast<const uint2*>(s_grid);
+        const uint16_t* q2 = reinterpret_cast<const uint16_t*>(&raw.qv);
+        W w;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint2 gp = grid_lut[q2[l0 >> 1] & 0x1FF];
+            const uint32_t s8 = q4fi_ksign8(q2[l0 >> 1] >> 9);
+            w.g[l0 + 0] = q4fi_apply_sign4(gp.x, s8 & 0xfu);
+            w.g[l0 + 1] = q4fi_apply_sign4(gp.y, s8 >> 4);
+        }
+        w.sc_b = raw.sc_b;
+        w.dw = __half2float(__ushort_as_half(raw.d_bits));
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
+        int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sumi0 = ggml_cuda_dp4a(r.g[j], u[j], sumi0);
+#pragma unroll
+        for (int j = 4; j < 8; ++j) sumi1 = ggml_cuda_dp4a(r.g[j], u[j], sumi1);
+        const int sumi = (__mul24(sumi0, (int) (r.sc_b & 0x0F)) + __mul24(sumi1, (int) (r.sc_b >> 4)) + (sumi0 + sumi1) / 2) / 4;
+        return (r.dw * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<23> {   // IQ4_XS
+    struct Raw { q4fi_u4_t qv; q4fi_u2_t hdr; };
+    struct W { int2 v[4]; float dws; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq4_xs* bq4 = reinterpret_cast<const block_iq4_xs*>(vbq) + kbx;
+        Raw r;
+        r.qv  = *reinterpret_cast<const q4fi_u4a4*>(bq4->qs + sb * 16);
+        r.hdr = *reinterpret_cast<const q4fi_u2a4*>(bq4);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t*) {
+        W w;
+        w.v[0] = get_int_from_table_16((int) raw.qv.x, kvalues_iq4nl);
+        w.v[1] = get_int_from_table_16((int) raw.qv.y, kvalues_iq4nl);
+        w.v[2] = get_int_from_table_16((int) raw.qv.z, kvalues_iq4nl);
+        w.v[3] = get_int_from_table_16((int) raw.qv.w, kvalues_iq4nl);
+        const int sl = (int) ((raw.hdr.y >> (8 * (sb >> 1))) & 0xffu);
+        const int sh = (int) (raw.hdr.x >> 16);
+        const int ls = ((sl >> (4 * (sb & 1))) & 0x0F) | (((sh >> (2 * sb)) & 0x03) << 4);
+        w.dws = __half2float(__ushort_as_half((uint16_t) (raw.hdr.x & 0xffffu))) * (float) (ls - 32);
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sumi = ggml_cuda_dp4a(r.v[j].x, u[j + 0], sumi);
+            sumi = ggml_cuda_dp4a(r.v[j].y, u[j + 4], sumi);
+        }
+        return (r.dws * d8) * (float) sumi;
+    }
+};
+template<> struct Q4fIqFmt<29> {   // IQ1_M
+    struct Raw { uint32_t qs_v; uint16_t qh_v; q4fi_u2_t sc_v; };
+    struct W { int g[8]; float delta[4]; int sc0, sc1; float dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq1_m* bq1 = reinterpret_cast<const block_iq1_m*>(vbq) + kbx;
+        Raw r;
+        r.qs_v = *reinterpret_cast<const q4fi_u1a2*>(bq1->qs + sb * 4);
+        r.qh_v = *reinterpret_cast<const uint16_t*>(bq1->qh + sb * 2);
+        r.sc_v = *reinterpret_cast<const q4fi_u2a2*>(bq1->scales);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t* __restrict__ s_grid) {
+        const uint8_t* qs = reinterpret_cast<const uint8_t*>(&raw.qs_v);
+        W w;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int qhl = (raw.qh_v >> (2 * l0)) & 0x0F;
+            const int grid = (int) s_grid[qs[l0 >> 1] | ((qhl & 0x07) << 8)];
+            w.g[l0 + 0] = (grid >> 0) & 0x0F0F0F0F;
+            w.g[l0 + 1] = (grid >> 4) & 0x0F0F0F0F;
+            w.delta[l0 >> 1] = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f * IQ1M_DELTA / 0x08);
+        }
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(&raw.sc_v);
+        iq1m_scale_t scale;
+        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        w.dw = __half2float(scale.f16);
+        const int tmp = sc[sb >> 1] >> (6 * (sb & 1));
+        w.sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
+        w.sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
+        int sumi[2] = {0, 0};
+        float sumf[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            sumi[l0 >> 2] = ggml_cuda_dp4a(r.g[l0 + 0], u[l0 + 0], sumi[l0 >> 2]);
+            sumi[l0 >> 2] = ggml_cuda_dp4a(r.g[l0 + 1], u[l0 + 1], sumi[l0 >> 2]);
+            int sumy = ggml_cuda_dp4a(u[l0 + 0], 0x01010101, 0);
+            sumy = ggml_cuda_dp4a(u[l0 + 1], 0x01010101, sumy);
+            sumf[l0 >> 2] += r.delta[l0 >> 1] * (float) sumy;
+        }
+        return (r.dw * d8) * ((sumi[0] + sumf[0]) * r.sc0 + (sumi[1] + sumf[1]) * r.sc1);
+    }
+};
+
+template<int TG, int RG, int NC>
+__device__ __forceinline__ void q4fi_gu_acc(const typename Q4fIqFmt<TG>::W (&w)[RG], const block_q8_1* __restrict__ s_b,
+                                            int kbx, int sb, float (&s)[RG][GRP_NC]) {
+#pragma unroll
+    for (int cc = 0; cc < NC; ++cc) {
+        const block_q8_1* b8 = s_b + cc * 64 + kbx * 8 + sb;
+        const int* qp = reinterpret_cast<const int*>(b8->qs);
+        int u[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u[j] = qp[j];
+        const float d8 = __low2float(b8->ds);
+#pragma unroll
+        for (int q = 0; q < RG; ++q) s[q][cc] += Q4fIqFmt<TG>::apply_u(w[q], u, d8);
+    }
+}
+
+template<int TD, int RD, int NC>
+__device__ __forceinline__ void q4fi_dn_acc_store(const typename Q4fIqFmt<TD>::W (&w)[RD], const block_q8_1* __restrict__ s_b,
+                                                  int kbx, int sb, int k, int r0, int e,
+                                                  const int32_t* __restrict__ ent_dst, float* __restrict__ out) {
+    float s[RD][GRP_NC];
+#pragma unroll
+    for (int q = 0; q < RD; ++q)
+#pragma unroll
+        for (int cc = 0; cc < GRP_NC; ++cc) s[q][cc] = 0.0f;
+#pragma unroll
+    for (int cc = 0; cc < NC; ++cc) {
+        const block_q8_1* b8 = s_b + cc * 16 + kbx * 8 + sb;
+        const int* qp = reinterpret_cast<const int*>(b8->qs);
+        int u[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u[j] = qp[j];
+        const float d8 = __low2float(b8->ds);
+#pragma unroll
+        for (int q = 0; q < RD; ++q) {
+            float term = Q4fIqFmt<TD>::apply_u(w[q], u, d8);
+#if defined(__HIPCC__)
+            asm("" : "+v"(term));   // no product joined with the sum's first add: that would differ by the number of columns (NC)
+#endif
+            s[q][cc] = term;
+        }
+    }
+    static_assert(RD == 4, "q4fi_dn_acc_store expects RD == 4");
+    float v[16];
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+#pragma unroll
+        for (int cc = 0; cc < 4; ++cc) v[q * 4 + cc] = s[q][cc];
+    const float sum = s26ts::tsum<16, 8>(v, k);
+    const int q = k >> 2, cc = k & 3;
+    if (cc < NC) out[(size_t) ent_dst[e + cc] * Q4F_H + r0 + 16 * q] = sum;
+}
+
+template<int TG, int TD, int RG, int RD>
+__global__ void __launch_bounds__(256) q4f_iq_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_dst, const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ X,
+    NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up, float* __restrict__ h, block_q8_1* __restrict__ hq,
+    float* __restrict__ out, Q4fCtr* __restrict__ c) {
+    constexpr int WG = Q4fIqGrid<TG>::WORDS;
+    constexpr int WD = (TG == TD) ? 0 : Q4fIqGrid<TD>::WORDS;
+    __shared__ uint32_t s_grid_g[WG > 0 ? WG : 1] __attribute__((aligned(16)));
+    __shared__ uint32_t s_grid_d[WD > 0 ? WD : 1] __attribute__((aligned(16)));
+    __shared__ block_q8_1 s_b[GRP_NC * 64];
+    __shared__ int s_t, s_last;
+    if constexpr (WG > 0) Q4fIqGrid<TG>::stage(s_grid_g, (int) threadIdx.x);
+    if constexpr (WD > 0) Q4fIqGrid<TD>::stage(s_grid_d, (int) threadIdx.x);
+    if constexpr (WG > 0 || WD > 0) __syncthreads();
+    const uint32_t* gg = WG > 0 ? s_grid_g : nullptr;
+    const uint32_t* gd = (TG == TD) ? gg : (WD > 0 ? s_grid_d : nullptr);
+
+    const int G = *n_groups;
+    constexpr int ngu = (2 * Q4F_FF) / (GU_ROWS * RG);
+    constexpr int nd  = Q4F_H / (16 * RD);
+    const int tot_gu = G * ngu, tot = tot_gu + G * nd;
+    constexpr unsigned U = Q4F_WV;
+    const bool w0 = threadIdx.x < 32;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    unsigned nxt = 0;
+    if (w0) nxt = atomicAdd(&c->ticket, 1u);
+    for (;;) {
+        __syncthreads();
+        if (w0) {
+            const int cur = (int) (__builtin_amdgcn_readfirstlane(nxt) / U);
+            s_t = cur;
+            if (cur < tot) nxt = atomicAdd(&c->ticket, 1u);
+        }
+        __syncthreads();
+        const int t = s_t;
+        if (t >= tot) break;
+        if (t < tot_gu) {
+            const int g = t / ngu, bx = t - g * ngu;
+            const int row0 = bx * GU_ROWS * RG + warp;
+            const uint8_t* blob = q4x_gptr(grp_ptr[g]);
+            const uint8_t* wr[RG];
+            int rr[RG];
+            bool upq[RG];
+#pragma unroll
+            for (int q = 0; q < RG; ++q) {
+                const int row = row0 + q * GU_ROWS;
+                upq[q] = row >= Q4F_FF;
+                rr[q] = upq[q] ? row - Q4F_FF : row;
+                wr[q] = blob + (upq[q] ? L.up_off : 0) + (size_t) rr[q] * L.gu_row;
+            }
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            const int kbx0 = lane >> 3, kbx1 = (lane + 32) >> 3, sb = lane & 7;
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e);
+                typename Q4fIqFmt<TG>::Raw raw0[RG], raw1[RG];
+#pragma unroll
+                for (int q = 0; q < RG; ++q) raw0[q] = Q4fIqFmt<TG>::fetch(wr[q], kbx0, sb);
+                __syncthreads();
+                for (int i = threadIdx.x; i < n * 64; i += 256) {
+                    const int cc = i >> 6, jj = i & 63;
+                    memcpy(&s_b[cc * 64 + jj], &X[(size_t) ent_tok[e + cc] * 64 + jj], sizeof(block_q8_1));
+                }
+                __syncthreads();
+                float s[RG][GRP_NC];
+#pragma unroll
+                for (int q = 0; q < RG; ++q)
+#pragma unroll
+                    for (int cc = 0; cc < GRP_NC; ++cc) s[q][cc] = 0.0f;
+                typename Q4fIqFmt<TG>::W w[RG];
+#pragma unroll
+                for (int q = 0; q < RG; ++q) w[q] = Q4fIqFmt<TG>::decode(raw0[q], sb, gg);
+#pragma unroll
+                for (int q = 0; q < RG; ++q) raw1[q] = Q4fIqFmt<TG>::fetch(wr[q], kbx1, sb);
+                switch (n) {
+                    case 1: q4fi_gu_acc<TG, RG, 1>(w, s_b, kbx0, sb, s); break;
+                    case 2: q4fi_gu_acc<TG, RG, 2>(w, s_b, kbx0, sb, s); break;
+                    case 3: q4fi_gu_acc<TG, RG, 3>(w, s_b, kbx0, sb, s); break;
+                    default: q4fi_gu_acc<TG, RG, 4>(w, s_b, kbx0, sb, s); break;
+                }
+#pragma unroll
+                for (int q = 0; q < RG; ++q) w[q] = Q4fIqFmt<TG>::decode(raw1[q], sb, gg);
+                switch (n) {
+                    case 1: q4fi_gu_acc<TG, RG, 1>(w, s_b, kbx1, sb, s); break;
+                    case 2: q4fi_gu_acc<TG, RG, 2>(w, s_b, kbx1, sb, s); break;
+                    case 3: q4fi_gu_acc<TG, RG, 3>(w, s_b, kbx1, sb, s); break;
+                    default: q4fi_gu_acc<TG, RG, 4>(w, s_b, kbx1, sb, s); break;
+                }
+                int j;
+                const float sum = q4x_tsum<RG>(s, lane, j);
+                if (j >= 0) {
+                    const int cc = j % GRP_NC;
+#pragma unroll
+                    for (int q = 0; q < RG; ++q)
+                        if (j / GRP_NC == q && cc < n) (upq[q] ? up : gate)[(size_t) (e + cc) * Q4F_FF + rr[q]] = sum;
+                }
+            }
+            __threadfence();
+            __syncthreads();
+            if (w0) s_last = __builtin_amdgcn_readfirstlane(atomicAdd(&c->grp[g], 1u)) / U == (unsigned) (ngu - 1);
+            __syncthreads();
+            if (s_last) {
+                __threadfence();
+                q4f_swiglu_group(gate, up, h, hq, (long long) e0 * Q4F_FF, (long long) e1 * Q4F_FF);
+                __threadfence();
+                __syncthreads();
+                if (w0) atomicAdd(&c->grp[g], 1u);
+            }
+        } else {
+            const int u = t - tot_gu, g = u / nd, bx = u - g * nd;
+            const int half = lane >> 4, k = lane & 15;
+            const int kbx = k >> 3, sb = k & 7;
+            const int r0 = bx * (16 * RD) + warp * 2 + half;
+            const uint8_t* blob = q4x_gptr(grp_ptr[g]);
+            typename Q4fIqFmt<TD>::Raw raw[RD];
+#pragma unroll
+            for (int q = 0; q < RD; ++q) {
+                const uint8_t* wr = blob + L.down_off + (size_t) (r0 + 16 * q) * L.d_row;
+                raw[q] = Q4fIqFmt<TD>::fetch(wr, kbx, sb);
+            }
+            typename Q4fIqFmt<TD>::W w[RD];
+#pragma unroll
+            for (int q = 0; q < RD; ++q) w[q] = Q4fIqFmt<TD>::decode(raw[q], sb, gd);
+            if (w0)
+                while ((unsigned) __builtin_amdgcn_readfirstlane(__hip_atomic_load(&c->grp[g], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) <
+                       (unsigned) (ngu + 1) * U)
+                    __builtin_amdgcn_s_sleep(1);
+            __syncthreads();
+            __threadfence();
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e);
+                if (e != e0) __syncthreads();
+                for (int i = threadIdx.x; i < n * 16; i += 256) {
+                    const int cc = i >> 4, jj = i & 15;
+                    memcpy(&s_b[cc * 16 + jj], &hq[(size_t) (e + cc) * 16 + jj], sizeof(block_q8_1));
+                }
+                __syncthreads();
+                switch (n) {
+                    case 1: q4fi_dn_acc_store<TD, RD, 1>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                    case 2: q4fi_dn_acc_store<TD, RD, 2>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                    case 3: q4fi_dn_acc_store<TD, RD, 3>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                    default: q4fi_dn_acc_store<TD, RD, 4>(w, s_b, kbx, sb, k, r0, e, ent_dst, out); break;
+                }
+            }
+        }
+    }
+    if (w0) {
+        __threadfence();
+        if (__builtin_amdgcn_readfirstlane(atomicAdd(&c->done, 1u)) / U == gridDim.x - 1) {
+            for (int g = (int) threadIdx.x; g < G; g += 32) atomicExch(&c->grp[g], 0u);
+            __threadfence();
+            if (threadIdx.x == 0) {
+                atomicExch(&c->ticket, 0u);
+                atomicExch(&c->done, 0u);
+            }
+        }
+    }
+}
+
+template<int TG, int TD, int RG = (TG == 29 ? 2 : 4), int RD = 4>
+bool q4f_iq_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                   const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
+    if (cap_groups > Q4F_GMAX) return false;
+    Q4fCtr* c = q4f_slot(s);
+    if (c == nullptr) return false;
+    const int64_t tiles = cap_groups * ((2 * L.n_ff) / (GU_ROWS * RG) + L.n_embd / (16 * RD));
+    const unsigned nb = (unsigned) std::min<int64_t>(blocks, tiles);
+    q4f_iq_kernel<TG, TD, RG, RD><<<nb, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, L, gate, up, h, hq, out, c);
+    return true;
+}
+
+template<int TG, int TD>
+bool q4f_iq_launch_rg(int rg_mode, const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
+                      const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                      const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, int blocks) {
+    // rg_mode: 0 = adaptive (RG=2 for T=1..7 where finer tiles + lower VGPRs win; RG=4 for T=8 where tile count saturates), 2 or 4 = forced
+    const bool use_rg2 = (TG == 29) || (rg_mode == 2) || (rg_mode == 0 && cap_groups <= 56);
+    if constexpr (TG == 29) {
+        return q4f_iq_launch<29, TD, 2, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks);
+    } else {
+        return use_rg2 ? q4f_iq_launch<TG, TD, 2, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks)
+                       : q4f_iq_launch<TG, TD, 4, 4>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, blocks);
+    }
+}
+
 bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                  const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
@@ -4745,12 +5331,27 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
                      lx = q4e_env("STRATA_Q4E_LX", 1), ts = q4e_env("STRATA_Q4E_TS", 1), min_cap = q4e_env("STRATA_Q4E_MIN", 32);
     static const int q4f = q4e_env("STRATA_Q4F", 1), q4f_blocks = q4e_env("STRATA_Q4F_BLOCKS", 384),
                      q4f_max = q4e_env("STRATA_Q4F_MAX", STRATA_Q4F_MAX_DEFAULT), q4f_iq = q4e_env("STRATA_Q4F_IQ", 1),
+                     q4f_iq3 = q4e_env("STRATA_Q4F_IQ3", 1), q4f_iq3_rg = q4e_env("STRATA_Q4F_IQ3_RG", 0),
                      q4f_q8 = q4e_env("STRATA_Q4F_Q8", 1);   // [claude 12-13] q8port: 0 = Q8_0 experts on the generic kernels
 #if __has_include("strata/core/geometry_selected.hpp")
     static const bool kQ4fQ4kDown = q4e_env("STRATA_Q4F_Q4KD", 1) != 0;
 #else
     constexpr bool kQ4fQ4kDown = false;
 #endif
+    // IQ3/IQ2/IQ1_M/IQ4_XS-down persistent single-launch path (all 40/40 layers of Heretic-v2/v3 & 30/40 IQ3_S/IQ4_XS layers of AD3)
+    if (on && q4f && q4f_iq3 && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0) {
+        bool ok = false;
+        if (L.gu_type == 21 && L.d_type == 21)      ok = q4f_iq_launch_rg<21, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 18 && L.d_type == 21) ok = q4f_iq_launch_rg<18, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 22 && L.d_type == 21) ok = q4f_iq_launch_rg<22, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 21 && L.d_type == 18) ok = q4f_iq_launch_rg<21, 18>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 16 && L.d_type == 21) ok = q4f_iq_launch_rg<16, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 17 && L.d_type == 21) ok = q4f_iq_launch_rg<17, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 16 && L.d_type == 22) ok = q4f_iq_launch_rg<16, 22>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 29 && L.d_type == 21) ok = q4f_iq_launch_rg<29, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        else if (L.gu_type == 21 && L.d_type == 23) ok = q4f_iq_launch_rg<21, 23>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        if (ok) return true;
+    }
     // decode / verify windows (cap = T x 8 <= 64): mostly one entry per group, where the one launch wins; prompt chunks
     // (several entries a group) keep the three launches
     if (on && q4f && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0 &&
@@ -5099,13 +5700,13 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 #define STRATA_MMVQ(T) case T: launch_mmvq<T>(W, rb, X, y, n_in, n_out, ncols, s); break;
         STRATA_MMVQ_FMTS(STRATA_MMVQ)
 #undef STRATA_MMVQ
-        default: std::fprintf(stderr, "iq_mmvq: type %d is not supported\n", t); std::exit(1);
+        default: strata::kernels::launch_failed("iq_mmvq: type %d is not supported\n", t);
     }
     check("iq_mmvq");
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
-    if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
+    if (n % 256 != 0 || !is_iq(t)) { strata::kernels::launch_failed("iq_dequant_f16: bad arguments\n"); }
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
     check("iq_dequant_f16");
 }
@@ -5123,14 +5724,14 @@ __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, siz
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
     if (n_tok <= 0) return;
-    if (n_embd % 256 != 0 || !embed_type_supported(t)) { std::fprintf(stderr, "iq_embed_rows: bad arguments\n"); std::exit(1); }
+    if (n_embd % 256 != 0 || !embed_type_supported(t)) { strata::kernels::launch_failed("iq_embed_rows: bad arguments\n"); }
     embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
         t, (const uint8_t*) table, row_bytes, tokens, n_embd, out);
     check("iq_embed_rows");
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
-    if (n % 256 != 0 || !embed_type_supported(t)) { std::fprintf(stderr, "iq_dequant_f32: bad arguments\n"); std::exit(1); }
+    if (n % 256 != 0 || !embed_type_supported(t)) { strata::kernels::launch_failed("iq_dequant_f32: bad arguments\n"); }
     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst, nullptr);
     check("iq_dequant_f32");
 }
@@ -5138,7 +5739,7 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        const float* tail) {
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
-    if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
+    if (n_embd % 256 != 0 || !is_iq(t)) { strata::kernels::launch_failed("iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); }
     const int64_t per_row = n_embd / 256;
     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
@@ -5149,9 +5750,8 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
 // widths): it exits with a message, like check() does for a failed launch.
 namespace {
 void hadamard_bad_block(const char* what, int block, int64_t width) {
-    std::fprintf(stderr, "%s: Hadamard block %d is not a power of two in [2, 1024] dividing the row width %lld "
+    strata::kernels::launch_failed("%s: Hadamard block %d is not a power of two in [2, 1024] dividing the row width %lld "
                          "(hadamard.txt's block and the expert widths disagree)\n", what, block, (long long) width);
-    std::exit(1);
 }
 constexpr int64_t kHadamardMaxRows = 65535;   // gridDim.y
 bool hadamard_block_ok(int block, int64_t width) {
@@ -5195,8 +5795,7 @@ const float* hadamard_device_signs(const float* host, int width) {
     if (d == nullptr) {
         if (cudaMalloc((void**) &d, (size_t) width * sizeof(float)) != cudaSuccess ||
             cudaMemcpy(d, host, (size_t) width * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-            std::fprintf(stderr, "hadamard_device_signs: %s\n", cudaGetErrorString(cudaGetLastError()));
-            std::exit(1);
+            strata::kernels::launch_failed("hadamard_device_signs: %s\n", cudaGetErrorString(cudaGetLastError()));
         }
     }
     return d;
@@ -5280,8 +5879,8 @@ __device__ __forceinline__ void row_dot2(const uint8_t* r0, const uint8_t* r1, c
     for (int k = lane; k < nb * F::ipb; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         const block_q8_1* xk = x + kbx * (F::qk / 32);
-        const float a = F::dot(r0, xk, kbx, iqs);
-        const float b = F::dot(r1, xk, kbx, iqs);
+        const auto a = F::dot(r0, xk, kbx, iqs);
+        const auto b = F::dot(r1, xk, kbx, iqs);
         s0 += a;
         s1 += b;
     }
@@ -5297,7 +5896,7 @@ __device__ __forceinline__ void row_dotn(const uint8_t* const* r, const block_q8
     for (int k = lane; k < nb * F::ipb; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         const block_q8_1* xk = x + kbx * (F::qk / 32);
-        float d[NR];
+        decltype(F::dot(r[0], xk, kbx, iqs)) d[NR];
 #pragma unroll
         for (int i = 0; i < NR; ++i) d[i] = F::dot(r[i], xk, kbx, iqs);
 #pragma unroll
@@ -5711,8 +6310,8 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
-                        const float a = F::dot(w0, xk, kbx, iqs);
-                        const float b = F::dot(w1, xk, kbx, iqs);
+                        const auto a = F::dot(w0, xk, kbx, iqs);
+                        const auto b = F::dot(w1, xk, kbx, iqs);
                         s0[j] += a;
                         s1[j] += b;
                     }
@@ -5950,7 +6549,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
-    if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
+    if (L.n_ff % 32 != 0) { strata::kernels::launch_failed("native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); }
     cudaStream_t s = (cudaStream_t) stream;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
     float* gate = (float*) scratch;
@@ -6108,7 +6707,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #define STRATA_GU(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         STRATA_GU_FMTS(STRATA_GU)
 #undef STRATA_GU
-        default: std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", L.gu_type); std::exit(1);
+        default: strata::kernels::launch_failed("native_expert_grouped: gate/up type %d\n", L.gu_type);
     }
 #if STRATA_EXP_LAYOUTS
     }
@@ -6174,7 +6773,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         STRATA_D_FMTS(STRATA_DOWN)
 #undef STRATA_DOWN
-        default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
+        default: strata::kernels::launch_failed("native_expert_grouped: down type %d\n", L.d_type);
     }
     check("native_expert_grouped/down");
 }
