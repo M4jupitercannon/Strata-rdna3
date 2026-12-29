@@ -56,14 +56,17 @@ The model itself is never copied to scratch.
 
 ## Launch
 
-`$W/run.json` (JSON has no variables: write the paths out):
+Write the config with the paths filled in by the shell:
 
-```json
-{"exe": "/scratch/dsv41/bundle/bin/strata-dsv41", "cwd": "/scratch/dsv41",
- "args": ["--pack", "/scratch/dsv41/pack", "--max-context", "32768", "--eos", "1", "--dspark", "auto", "--tp", "1"],
- "tokenizer": "/scratch/dsv41/pack/tokenizer", "arch": "deepseek41", "model_name": "deepseek-v4.1-flash",
+```bash
+P=$W/pack
+cat > $W/run.json <<EOF
+{"exe": "$B/bin/strata-dsv41", "cwd": "$W",
+ "args": ["--pack", "$P", "--max-context", "32768", "--eos", "1", "--dspark", "auto", "--tp", "1"],
+ "tokenizer": "$P/tokenizer", "arch": "deepseek41", "model_name": "deepseek-v4.1-flash",
  "backend": "hip", "gpu": [0, 1, 2, 3, 4, 5, 6, 7], "gpu_order": "as_given", "layer_split": "auto",
- "strict_dsv41": true, "engine_ready_s": 3600, "log": "/scratch/dsv41/engine.log"}
+ "strict_dsv41": true, "engine_ready_s": 3600, "log": "$W/engine.log"}
+EOF
 ```
 
 ```bash
