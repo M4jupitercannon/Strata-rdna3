@@ -20,6 +20,7 @@ expert layout: not the payload, not the drafter or vision files, not whether the
 from __future__ import annotations
 
 import argparse
+import math
 import pathlib
 import re
 import sys
@@ -49,15 +50,32 @@ DENSE = {"attn_q_a", "attn_q_b", "attn_kv", "attn_output_a", "attn_output_b", "a
          "indexer.attn_q_b", "indexer.attn_k", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "engram_kv", "engram_wkv"}
 ROUTED = ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")
 
-# what the shape checks need (pack_gguf.py geometry()'s names -> the GGUF key, for the message)
-GEOMETRY = {
+# What the engine reads from ds4.txt (ds4_model.cu Geo::from()): pack_gguf.py geometry()'s name -> the GGUF key.  A value the
+# header lacks is no error there: the pack leaves it out and the engine takes 0 or a default of its own, while the model's
+# config has them all (tools/dsv41/ref.py reads them without a default).  So each must be in the header.
+GEOMETRY = {   # positive integers
     "hidden_size": "embedding_length", "num_hidden_layers": "block_count", "num_attention_heads": "attention.head_count",
     "head_dim": "attention.key_length", "q_lora_rank": "attention.q_lora_rank",
     "o_lora_rank": "attention.output_lora_rank", "o_groups": "attention.output_group_count",
     "n_routed_experts": "expert_count", "num_experts_per_tok": "expert_used_count",
     "moe_intermediate_size": "expert_feed_forward_length", "hc_mult": "hyper_connection.count",
     "index_n_heads": "attention.indexer.head_count", "index_head_dim": "attention.indexer.key_length",
+    "qk_rope_head_dim": "rope.dimension_count", "sliding_window": "attention.sliding_window",
+    "hc_sinkhorn_iters": "hyper_connection.sinkhorn_iterations", "index_topk": "attention.indexer.top_k",
+    "rope_scaling.original_max_position_embeddings": "rope.scaling.original_context_length",
 }
+CANDIDATES = {   # positive integers when there is a candidate source layer (-1: none)
+    "candidate_topk_blocks": "attention.indexer.candidate_top_k_blocks",
+    "candidate_block_size": "attention.indexer.candidate_block_size",
+}
+NUMBERS = {   # positive numbers
+    "rms_norm_eps": "attention.layer_norm_rms_epsilon", "hc_eps": "hyper_connection.epsilon",
+    "routed_scaling_factor": "expert_weights_scale", "rope_theta": "rope.freq_base",
+    "compress_rope_theta": "attention.compress_rope_freq_base", "rope_scaling.factor": "rope.scaling.factor",
+    "rope_scaling.beta_fast": "rope.scaling.yarn_beta_fast", "rope_scaling.beta_slow": "rope.scaling.yarn_beta_slow",
+}
+LISTS = {"compress_ratios": "attention.compress_ratios", "kv_source_layer_ids": "attention.kv_source_layers",
+         "index_source_layer_ids": "attention.indexer.source_layers"}
 
 
 class HeaderError(Exception):
@@ -274,18 +292,39 @@ class Check:
         g = self.packer(PG.geometry, self.kv, len(vocab))
         if g is None:
             return None
-        for k, key in GEOMETRY.items():
-            if type(g[k]) is not int or g[k] <= 0:
-                self.bad("metadata: %s.%s is %r, expected a positive integer" % (ARCH, key, g[k]))
+
+        def want(key, v, ok, what):
+            if not ok:
+                self.bad("metadata: %s is %s, expected %s%s: use the first shard's whole header"
+                         % (key, "missing" if v is None else repr(v), what,
+                            " - the pack would leave it out and the engine run with a default" if v is None else ""))
+
+        cand, nl = g["candidate_source_layer_id"], g["num_hidden_layers"]
+        want(ARCH + ".attention.indexer.candidate_source_layer", cand,
+             type(cand) is int and -1 <= cand and (type(nl) is not int or cand < nl), "a layer of the trunk or -1")
+        for k, key in {**GEOMETRY, **({} if cand == -1 else CANDIDATES)}.items():
+            want("%s.%s" % (ARCH, key), g[k], type(g[k]) is int and g[k] > 0, "a positive integer")
+        for k, key in NUMBERS.items():
+            want("%s.%s" % (ARCH, key), g[k], type(g[k]) in (int, float) and math.isfinite(g[k]) and g[k] > 0,
+                 "a positive number")
+        for k, key in LISTS.items():
+            want("%s.%s" % (ARCH, key), g[k] or None, g[k] and all(type(x) is int for x in g[k]), "a list of integers")
+        # (geometry() itself puts a default for these two)
+        clamp, eos = self.kv.get(ARCH + ".swiglu_clamp_exp"), self.kv.get("tokenizer.ggml.eos_token_id")
+        want(ARCH + ".swiglu_clamp_exp", clamp, isinstance(clamp, list) and clamp
+             and type(clamp[0]) in (int, float) and math.isfinite(clamp[0]) and clamp[0] >= 0,
+             "a list of numbers")
+        want("tokenizer.ggml.eos_token_id", eos, type(eos) is int and 0 <= eos < (len(vocab) or eos + 1),
+             "a token of the vocabulary")
         if len(self.problems) > n_before:
             return None
-        for k, ok, want in (("head_dim", g["head_dim"] == 512, "512"), ("index_head_dim", g["index_head_dim"] == 128, "128"),
-                            ("num_experts_per_tok", g["num_experts_per_tok"] <= 8, "at most 8"),
-                            ("hc_mult", g["hc_mult"] <= 8, "at most 8"), ("o_groups", g["o_groups"] <= 16, "at most 16"),
-                            ("o_groups", g["num_attention_heads"] * g["head_dim"] % g["o_groups"] == 0,
-                             "a divisor of the attention width")):
+        for k, ok, takes in (("head_dim", g["head_dim"] == 512, "512"), ("index_head_dim", g["index_head_dim"] == 128, "128"),
+                             ("num_experts_per_tok", g["num_experts_per_tok"] <= 8, "at most 8"),
+                             ("hc_mult", g["hc_mult"] <= 8, "at most 8"), ("o_groups", g["o_groups"] <= 16, "at most 16"),
+                             ("o_groups", g["num_attention_heads"] * g["head_dim"] % g["o_groups"] == 0,
+                              "a divisor of the attention width")):
             if not ok:
-                self.bad("metadata: %s.%s is %d, the engine takes %s" % (ARCH, GEOMETRY[k], g[k], want))
+                self.bad("metadata: %s.%s is %d, the engine takes %s" % (ARCH, GEOMETRY[k], g[k], takes))
         if len(g["compress_ratios"]) < g["num_hidden_layers"]:
             self.bad("metadata: %d attention.compress_ratios for %d layers" %
                      (len(g["compress_ratios"]), g["num_hidden_layers"]))

@@ -36,6 +36,8 @@ def value(v) -> bytes:
         return struct.pack("<IIQ", 9, 8, len(v)) + b"".join(map(s, v))
     if isinstance(v, list):
         return struct.pack("<IIQ%dq" % len(v), 9, 11, len(v), *v)
+    if isinstance(v, float):
+        return struct.pack("<Id", 12, v)
     return struct.pack("<Iq", 11, v)
 
 
@@ -59,6 +61,14 @@ def model():
           A + "expert_feed_forward_length": FF, A + "hyper_connection.count": HC, A + "attention.indexer.head_count": IXH,
           A + "attention.indexer.key_length": 128, A + "attention.compress_ratios": [4, 4],
           A + "attention.kv_source_layers": [0], A + "attention.indexer.source_layers": [0],
+          A + "rope.dimension_count": 64, A + "attention.sliding_window": 128, A + "hyper_connection.sinkhorn_iterations": 5,
+          A + "hyper_connection.epsilon": 1e-6, A + "attention.indexer.top_k": 16,
+          A + "attention.indexer.candidate_source_layer": 0, A + "attention.indexer.candidate_top_k_blocks": 4,
+          A + "attention.indexer.candidate_block_size": 8, A + "attention.layer_norm_rms_epsilon": 1e-20,
+          A + "expert_weights_scale": 1.5, A + "swiglu_clamp_exp": [7, 7], A + "rope.freq_base": 10000.0,
+          A + "attention.compress_rope_freq_base": 20000.0, A + "rope.scaling.original_context_length": 4096,
+          A + "rope.scaling.factor": 16.0, A + "rope.scaling.yarn_beta_fast": 32.0, A + "rope.scaling.yarn_beta_slow": 1.0,
+          "tokenizer.ggml.eos_token_id": 1,
           A + "engram.layers": [1], A + "engram.max_ngram_size": NGRAM, A + "engram.head_count": EHEADS,
           A + "engram.head_dim": EHD, A + "engram.pad_token_id": 0, A + "engram.token_map": list(range(VOCAB)),
           A + "engram.multipliers": [1] * NGRAM, A + "engram.primes": [5] * COLS,
@@ -228,11 +238,29 @@ class Inventory(unittest.TestCase):
         self.rejected("layers [2]")
 
     def test_metadata(self):
-        for key in list(CI.GEOMETRY.values()) + ["attention.compress_ratios"]:
+        """Without any one key of the control's header: rejected, by name (the Engram's keys: test_missing_engram_metadata)."""
+        for key in model()[0]:
+            if key == "general.architecture" or ".engram." in key:
+                continue
             with self.subTest(key):
                 self.kv, self.t = model()
-                del self.kv[A + key]
-                self.rejected(key)
+                del self.kv[key]
+                self.rejected(key, "missing")
+                rc, out = self.run_main(self.dir / "model.gguf")
+                self.assertEqual(rc, 1)
+                self.assertNotIn("PASS", out)
+        for key in ("rope.dimension_count", "attention.sliding_window", "hyper_connection.sinkhorn_iterations",
+                    "attention.indexer.top_k", "rope.freq_base"):
+            with self.subTest(key + " = 0"):
+                self.kv, self.t = model()
+                self.kv[A + key] = 0
+                self.rejected(key, "is 0")
+        for key, v in (("rope.scaling.factor", float("nan")), ("attention.sliding_window", 128.0), ("swiglu_clamp_exp", [-1]),
+                       ("attention.indexer.candidate_source_layer", 99)):
+            with self.subTest("%s = %r" % (key, v)):
+                self.kv, self.t = model()
+                self.kv[A + key] = v
+                self.rejected(key, "is ")
         for key in ("general.architecture", "tokenizer.ggml.tokens", "tokenizer.chat_template"):
             with self.subTest(key):
                 self.kv, self.t = model()
@@ -241,6 +269,20 @@ class Inventory(unittest.TestCase):
         self.kv, self.t = model()
         self.kv[A + "attention.compress_ratios"] = [4, 8]
         self.rejected("layer 1", "KV source")
+
+    def test_no_candidate_source(self):
+        self.kv[A + "attention.indexer.candidate_source_layer"] = -1
+        del self.kv[A + "attention.indexer.candidate_top_k_blocks"], self.kv[A + "attention.indexer.candidate_block_size"]
+        self.assertEqual(self.problems(), [])
+
+    def test_every_value_the_engine_reads_is_checked(self):
+        src = (ROOT / "src/dsv41/ds4_model.cu").read_text()
+        body = src[src.index("void from(const Pack& p)"):]
+        read = set(re.findall(r'p\.(?:num|list)\("([^"]+)"', body[:body.index("n_mtp =")]))
+        self.assertIn("sliding_window", read)
+        other = {"vocab_size", "eos_token_id", "swiglu_limit", "candidate_source_layer_id", "engram_layer_ids"}   # by name
+        drafter = {k for k in read if k.startswith("dspark_")}   # (not checked: absent means no drafter)
+        self.assertEqual(read - drafter, other | {*CI.GEOMETRY, *CI.CANDIDATES, *CI.NUMBERS, *CI.LISTS})
 
     # ---- Engram
 
