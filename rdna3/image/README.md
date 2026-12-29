@@ -3,7 +3,7 @@
 The runtime of [`launch_dsv41_flash1214.md`](../launch_dsv41_flash1214.md) in one image: ROCm 7.1.0, the engine bundle, the Python
 packages and strict serving. The weights are not in it, and nothing is downloaded at run time.
 
-**Never built with Docker and never run on a GPU.** See [Untested](#untested).
+The [overlay](#replace-only-the-entrypoint) and a run on a GPU are untested here. See [Untested](#untested).
 
 ## Build
 
@@ -21,13 +21,37 @@ bash rdna3/image/build.sh         # image strata-dsv41-flash1214:<commit>; print
 Pinned: base image by digest, Ubuntu packages by snapshot date, AMD packages by version (signed repository, key by SHA-256), wheels
 by SHA-256. The inputs are the same each time; the image ID is not, because layers hold file times.
 
-## Run
+### Replace only the entrypoint
+
+For a change of `entrypoint.py` alone, on the host that has the image of `6feea4f29`. In a checkout with the change committed; no
+bundle, no download:
 
 ```bash
-IMAGE=strata-dsv41-flash1214:$(git rev-parse HEAD)
+BASE=strata-dsv41-flash1214:6feea4f296268fedf7ceb4bbf849098421a9b5c0
+COMMIT=$(git rev-parse HEAD)
+IMAGE=strata-dsv41-flash1214:6feea4f29-entrypoint-$COMMIT
+git diff --quiet HEAD -- rdna3/image/entrypoint.py && docker image inspect --format 'base {{.Id}}' "$BASE" &&
+DOCKER_BUILDKIT=1 docker build --label "strata.entrypoint.revision=$COMMIT" -t "$IMAGE" -f - rdna3/image <<EOF
+FROM $BASE
+COPY --chmod=644 entrypoint.py /opt/dsv41/app/rdna3/image/entrypoint.py
+EOF
+docker run --rm --network none --entrypoint sha256sum "$IMAGE" /opt/dsv41/app/rdna3/image/entrypoint.py
+sha256sum rdna3/image/entrypoint.py      # must be the same
+```
+
+`org.opencontainers.image.revision` stays at `6feea4f29`, which is right for the engine and the rest of the image. To undo:
+`docker image rm "$IMAGE"`; the base image is not changed.
+
+## Run
+
+`MODELS` is the folder that holds `DeepSeek-V4.1-Flash-1214/` (a file from Prewarm), or else the file itself.
+
+```bash
+IMAGE=strata-dsv41-flash1214:$(git rev-parse HEAD)      # or the overlay's tag
+MODELS=/path/to/models
 docker run --rm --init --name dsv41 --network host --read-only --cap-drop ALL --security-opt no-new-privileges \
   --device /dev/kfd --device /dev/dri \
-  -v /path/to/models:/models:ro -v /path/to/scratch:/scratch \
+  -v "$MODELS":/models:ro -v /path/to/scratch:/scratch \
   $IMAGE check        # all checks and the pack; no server
 ```
 
@@ -35,7 +59,7 @@ Leave out `check` to serve on `127.0.0.1:8080`. `GET /health` tells when the mod
 
 | mount | content |
 |---|---|
-| `/models`, read-only | `DeepSeek-V4.1-Flash-1214-Q4_K_M.gguf`, put there beforehand. 444894867968 bytes, SHA-256 `944c80b10f4059e610d13183e290404f2aba733d6920b8e29f86d072d07b443f`: the values published at revision `067f98c805a3eded6195e5a53087e1128f7c348f` of `OpenferenceLabs/DeepSeek-V4.1-Flash-1214-GGUF` |
+| `/models`, read-only | `DeepSeek-V4.1-Flash-1214/DeepSeek-V4.1-Flash-1214-Q4_K_M.gguf` or, only without it, `DeepSeek-V4.1-Flash-1214-Q4_K_M.gguf`; both at once are refused. Put there beforehand. 444894867968 bytes, SHA-256 `944c80b10f4059e610d13183e290404f2aba733d6920b8e29f86d072d07b443f`: the values published at revision `067f98c805a3eded6195e5a53087e1128f7c348f` of `OpenferenceLabs/DeepSeek-V4.1-Flash-1214-GGUF` |
 | `/scratch`, writable | a separate folder with at least 1 GiB free, one per container. The image writes only to `/scratch/dsv41`. The engine log there grows without a limit. With `--cap-drop ALL`, the folder must belong to the container's user (root, unless `--user` is given) |
 
 | variable | default | |
@@ -51,7 +75,7 @@ The first failure ends the container with exit code 1 and a line `entrypoint: RE
 
 1. Settings. Variables that hide, renumber or disguise cards are refused, even when empty: `HIP_VISIBLE_DEVICES`,
    `ROCR_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`, `CUDA_VISIBLE_DEVICES`, `HSA_OVERRIDE_GFX_VERSION`.
-2. Model: present, exact size, GGUF, not writable, and no drafter, vision or Engram files beside it that the packer would add.
+2. Model: at exactly one of the two paths, exact size, GGUF, not writable, and no drafter, vision or Engram files beside it that the packer would add.
 3. Scratch: present, separate, writable, enough space, not in use by another container.
 4. GGUF header: `rdna3/check_dsv41_inventory.py`.
 5. Bundle and GPUs: `bundle.py smoke --devices 8`. Exactly eight different gfx1100 cards must each compute the right answer.
@@ -80,7 +104,7 @@ with that Python. The real entrypoint, on a read-only root, rejected an absent m
 
 ## Untested
 
-- `docker build` itself: the pinned base image, `ADD --checksum`, `COPY --from`, the final image and its size (the unpacked root was
+- The overlay build. For the full build, this file has no record of a result: the pinned base image, `ADD --checksum`, `COPY --from`, the final image and its size (the unpacked root was
   about 8 GiB).
 - `docker run` with the options above: whether these devices and dropped capabilities are enough for ROCm.
 - Anything on a GPU: the smoke, a wrong or missing card on real hardware (tested only as a failing stub and with no GPU at all), the

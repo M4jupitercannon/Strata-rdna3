@@ -24,7 +24,9 @@ BUNDLE = APP.parent / "bundle"
 ENGINE = BUNDLE / "bin/strata-dsv41"
 
 # OpenferenceLabs/DeepSeek-V4.1-Flash-1214-GGUF at 067f98c805a3eded6195e5a53087e1128f7c348f
-MODEL = Path("/models/DeepSeek-V4.1-Flash-1214-Q4_K_M.gguf")
+NESTED = Path("/models/DeepSeek-V4.1-Flash-1214/DeepSeek-V4.1-Flash-1214-Q4_K_M.gguf")   # as Prewarm lays it out
+FLAT = Path("/models/DeepSeek-V4.1-Flash-1214-Q4_K_M.gguf")
+MODEL = NESTED   # start() sets the one that is there
 MODEL_BYTES = 444894867968
 MODEL_SHA256 = "944c80b10f4059e610d13183e290404f2aba733d6920b8e29f86d072d07b443f"
 
@@ -67,6 +69,23 @@ def settings(env) -> dict:
     if tuning:
         say(f"WARNING: these change the server or the engine: {', '.join(tuning)}")
     return out
+
+
+def find_model() -> Path:
+    found = []
+    for p in (NESTED, FLAT):
+        try:
+            p.lstat()   # a dangling link counts as there: it must not lead to the other file
+            found.append(p)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            raise Reject(f"no usable weights: {e}") from None
+    if not found:
+        raise Reject(f"no usable weights: neither {NESTED} nor {FLAT} is there")
+    if len(found) > 1:
+        raise Reject(f"ambiguous weights: both {NESTED} and {FLAT} are there, mount only one")
+    return found[0]
 
 
 def check_model() -> None:
@@ -166,7 +185,9 @@ def server_config(work: Path, pack: Path, max_context: int) -> Path:
 
 
 def start(mode: str) -> None:
+    global MODEL
     s = settings(os.environ)
+    MODEL = find_model()
     say(f"model {MODEL}")
     check_model()
     work = prepare_scratch()

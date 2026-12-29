@@ -41,7 +41,7 @@ import os, pathlib, sys
 sys.path.insert(0, sys.argv.pop(1))
 import entrypoint as e
 root = pathlib.Path(sys.argv.pop(1))
-e.MODEL, e.SCRATCH = root / "models/m.gguf", root / "scratch"
+e.NESTED, e.FLAT, e.SCRATCH = root / "models/m/m.gguf", root / "models/m.gguf", root / "scratch"
 e.MODEL_BYTES, e.MODEL_SHA256 = int(sys.argv.pop(1)), sys.argv.pop(1)
 e.os.access = lambda p, mode: bool(os.stat(p).st_mode & 0o222)
 sys.exit(e.main())
@@ -71,7 +71,9 @@ class Entrypoint(unittest.TestCase):
         self.write_model(WEIGHTS)
 
     def remove(self):
-        self.model.parent.chmod(0o755)
+        for d in (self.t / "models", self.t / "models/m"):
+            if d.is_dir():
+                d.chmod(0o755)
         shutil.rmtree(self.t)
 
     def write_model(self, data):
@@ -80,6 +82,15 @@ class Entrypoint(unittest.TestCase):
         self.model.write_bytes(data)
         self.model.chmod(0o444)
         self.model.parent.chmod(0o555)
+
+    def nest(self):
+        """Move the model from the flat path to the one Prewarm uses."""
+        self.model.parent.chmod(0o755)
+        self.model.unlink()
+        self.model = self.t / "models/m/m.gguf"
+        self.model.parent.mkdir()
+        self.write_model(WEIGHTS)
+        self.model.parent.parent.chmod(0o555)
 
     def argv(self, *args):
         return [sys.executable, "-B", "-c", DRIVER, str(self.t / "opt/app/rdna3/image"), str(self.t), str(len(WEIGHTS)),
@@ -123,6 +134,78 @@ class Entrypoint(unittest.TestCase):
         self.assertIs(cfg["strict_dsv41"], True)
         self.assertEqual((cfg["backend"], cfg["gpu"], cfg["exe"]), ("hip", list(range(8)), bundle + "/bin/strata-dsv41"))
         self.assertEqual(cfg["args"][-2:], ["--tp", "1"])
+
+    def test_default_paths(self):
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import entrypoint as e; print(e.NESTED, e.FLAT, e.MODEL_BYTES, e.MODEL_SHA256)"
+        out = subprocess.run([sys.executable, "-B", "-c", code, str(HERE)], capture_output=True, text=True, check=True).stdout
+        name = "DeepSeek-V4.1-Flash-1214-Q4_K_M.gguf"
+        self.assertEqual(out.split(), [f"/models/DeepSeek-V4.1-Flash-1214/{name}", f"/models/{name}", "444894867968",
+                                       "944c80b10f4059e610d13183e290404f2aba733d6920b8e29f86d072d07b443f"])
+
+    def test_nested_model(self):
+        self.nest()
+        p = self.start()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.names(), self.ORDER)
+        self.assertIn(f"entrypoint: model {self.model}\n", p.stdout)
+        by_name = {name: args for name, args, _ in self.calls()}
+        self.assertEqual(by_name["inventory"], [str(self.model)])
+        self.assertEqual(by_name["pack"], ["--model", str(self.t / "models/m"), "--shards", "m.gguf",
+                                           "--out", str(self.scratch / "dsv41/pack")])
+
+    def test_nested_model_gets_the_same_checks(self):
+        self.nest()
+        self.write_model(WEIGHTS[:-1] + b"X")
+        self.rejected("SHA-256 is", ["inventory", "bundle"])
+        self.write_model(WEIGHTS[:-1])
+        self.rejected("unfinished copy")
+        self.write_model(b"XXXX" + WEIGHTS[4:])
+        self.rejected("not a GGUF")
+        self.write_model(WEIGHTS)
+        self.model.chmod(0o644)
+        self.rejected("m/m.gguf is writable")
+        self.model.chmod(0o444)
+        self.model.parent.chmod(0o755)
+        self.rejected("models/m is writable")
+        self.model.parent.chmod(0o555)
+        self.model.parent.parent.chmod(0o755)
+        for extra in ("models/vision", "models/m/Engram"):
+            with self.subTest(extra):
+                self.model.parent.chmod(0o755)
+                (self.t / extra).mkdir()
+                self.model.parent.chmod(0o555)
+                self.rejected("would add")
+                self.model.parent.chmod(0o755)
+                (self.t / extra).rmdir()
+
+    def test_ambiguous_model(self):
+        self.nest()
+        flat = self.t / "models/m.gguf"
+        flat.parent.chmod(0o755)
+        flat.write_bytes(WEIGHTS)
+        self.rejected("ambiguous weights")
+        flat.unlink()
+        flat.symlink_to("m/m.gguf")
+        self.rejected("ambiguous weights")
+        self.model.parent.chmod(0o755)
+        self.model.unlink()
+        self.model.symlink_to("gone")
+        self.rejected("ambiguous weights")
+        flat.unlink()
+        self.rejected("no usable weights")   # a broken nested link alone
+
+    def test_flat_model_is_used_only_without_a_nested_one(self):
+        self.model.parent.chmod(0o755)
+        folder = self.model.parent / "m"
+        folder.mkdir()
+        self.model.parent.chmod(0o555)
+        p = self.start("check")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(f"entrypoint: model {self.model}\n", p.stdout)
+        self.model.parent.chmod(0o755)
+        folder.rmdir()
+        folder.write_text("")   # the nested path cannot be looked up: not the same as absent
+        self.rejected("no usable weights")
 
     def test_config_passes_the_real_strict_check(self):
         self.assertEqual(self.start(DSV41_MAX_CONTEXT="4096").returncode, 0)
