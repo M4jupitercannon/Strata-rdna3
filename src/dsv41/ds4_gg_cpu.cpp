@@ -3,6 +3,7 @@
 // these types (native_expert split-base rows) is not in Strata's tree; this one is plain and complete, not tuned.
 #include "ds4_gguf_cpu.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -278,6 +279,13 @@ bool gg_row_to_bf16(int type, const uint8_t* row, int k, uint16_t* out) {
     }
     return true;
 }
+bool gg_row_to_f32(int type, const uint8_t* row, int k, float* out) {
+    init_once();
+    const ggml_type_traits* t = ggml_get_type_traits((ggml_type) type);
+    if (t == nullptr || t->to_float == nullptr) return false;
+    t->to_float(row, out, k);
+    return true;
+}
 }  // namespace strata::ds4::gguf
 #else
 namespace strata::ds4::gguf {
@@ -290,5 +298,31 @@ void gg_cpu_quant(int, const float*, int, void*) {}
 void gg_cpu_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int, int, float) {}
 void gg_cpu_down(const IqCpu&, const uint8_t*, const void* const*, int, float* const*, int, int) {}
 bool gg_row_to_bf16(int, const uint8_t*, int, uint16_t*) { return false; }
+bool gg_row_to_f32(int, const uint8_t*, int, float*) { return false; }
 }  // namespace strata::ds4::gguf
 #endif
+
+namespace strata::ds4::gguf {
+bool gg_q4k_values(size_t bytes, const std::function<bool(size_t, size_t, uint8_t*)>& read, std::vector<float>& v,
+                   std::string& err) {
+    if (bytes == 0 || bytes % kQ4kBytes != 0) {
+        err = "Q4_K of " + std::to_string(bytes) + " bytes (not whole superblocks)";
+        return false;
+    }
+    const size_t nb = bytes / kQ4kBytes, step = 64;
+    std::vector<uint8_t> raw(std::min(nb, step) * kQ4kBytes);
+    v.resize(nb * 256);
+    for (size_t b = 0; b < nb; b += step) {
+        const size_t n = std::min(step, nb - b);
+        if (!read(b * kQ4kBytes, n * kQ4kBytes, raw.data())) {
+            err = "read failed";
+            return false;
+        }
+        if (!gg_row_to_f32(12, raw.data(), (int) (n * 256), v.data() + b * 256)) {   // (12: ggml's Q4_K)
+            err = "this build has no ggml decode for Q4_K (STRATA_NATIVE_EXPERTS=OFF)";
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace strata::ds4::gguf

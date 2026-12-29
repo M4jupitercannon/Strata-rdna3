@@ -20,8 +20,8 @@ weight bits. Activation quantization and accumulation still vary by path.
 
 ## Conditional memory bound
 
-T26 supplied no Flash-1214 dimensions. Use the example geometry in
-`tests/dsv41/ds4_gguf_test.cu` only until the actual headers are checked.
+The pinned header read by `rdna3/check_dsv41_remote_header.py` has 384 experts,
+D = 5120 and F = 2304: the upper bounds below, with Q6_K down in 20 layers.
 For 20 layers with at most 384 experts each, D ≤ 5120 and F ≤ 2304, both
 multiples of 256, an expert has D × F / 256 blocks per role.
 At the upper bounds the raw matrix sizes are already 256-byte aligned.
@@ -51,9 +51,9 @@ other weights, runtime buffers, staging, caches and KV. Total fit is unknown.
 
 After approval, use a fresh build directory, a local llama.cpp checkout at
 the revision in `third_party/ggml/VERSION.txt` in STRATA_GGML_DIR, and an
-authorized pack directory in PACK. Integrate the parallel Q4_K loader first.
-The separate `rdna3/check_dsv41_inventory.py` still rejects routed Q6_K.
-Update its down-role rule separately and revalidate the actual inventory.
+authorized pack directory in PACK. Run `rdna3/check_dsv41_inventory.py` on the
+downloaded file first. The Q4_K Engram and float tensors need ggml-cpu, so
+keep STRATA_NATIVE_EXPERTS=ON.
 Check licenses, pack checksums, shapes and all role types before inference.
 
 ```bash

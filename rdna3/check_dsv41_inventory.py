@@ -9,9 +9,8 @@ no GPU, no inference.  The verdict comes from each tensor's own type id, never f
 
 Each role has its own list of types, because the engine reads each with other code (src/dsv41):
   dense    attention, shared experts, head, Engram projection: ds4_model.cu mat()   - Q5_K and Q6_K are fine here
-  routed   ffn_{gate,up,down}_exps: the fused kernels of ds4_iq.cu DS4_IQ_SWITCH, ds4_tq.cu, ds4_gguf.cu - no Q5_K, no
-           Q6_K.  iq::supported() does list both, so the load passes; the kernel call then returns false and
-           ds4_gguf.cu does not look at it.  pack_gguf.py and --pack-info do not catch this either.
+  routed   ffn_{gate,up,down}_exps: the fused kernels of ds4_iq.cu expert_supported(), ds4_tq.cu, ds4_gguf.cu - Q6_K for
+           down only, no Q5_K.  The engine refuses any other type when it loads the pack; this says so before packing.
   others   norms / router / mHC, the indexer's projection, the embedding, the Engram table: see ROLE_TYPES
 
 Exit code 0: nothing found.  1: at least one problem, each with what to do.  A pass covers the inventory for a single-card
@@ -38,14 +37,17 @@ FUSED_IQ = frozenset({"Q2_K", "Q3_K", "Q4_K", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_
                       "IQ4_NL"})
 FUSED_TQ = frozenset({"TQK6", "TQK7", "TQK5X", "TQK4X", "TQK5T", "TQK4T"})
 FUSED = FUSED_IQ | FUSED_TQ | {"MXFP4"}
+FUSED_DOWN = FUSED | {"Q6_K"}   # (DS4_IQ_DOWN_SWITCH)
+MAX_WIDTH = 8192                # ds4_gguf.cu kMaxEmbd
 
 ROLE_TYPES = {
     "dense": (frozenset({"BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K"}), "ds4_model.cu mat()"),
-    "float": (frozenset({"F32", "F16", "BF16", "Q8_0"}), "ds4_model.cu f32() / f16raw()"),
+    "float": (frozenset({"F32", "F16", "BF16", "Q8_0", "Q4_K"}), "ds4_model.cu f32() / f16raw()"),
     # (no trellis types: the host decodes the table with ggml's own to_float, and ggml's tables have none of them)
     "embedding": (FUSED_IQ | {"MXFP4", "BF16", "Q8_0", "Q5_K", "Q6_K"}, "ds4_model.cu embed.weight / ds4_gg_cpu.cpp gg_row_to_bf16()"),
-    "engram table": (frozenset({"MXFP8", "Q6_K", "IQ4_NL"}), "ds4_model.cu Engram table"),
-    "routed expert": (FUSED, "ds4_iq.cu DS4_IQ_SWITCH / ds4_tq.cu / ds4_gguf.cu"),
+    "engram table": (frozenset({"MXFP8", "Q6_K", "IQ4_NL", "Q4_K"}), "ds4_model.cu Engram table"),
+    "routed gate/up": (FUSED, "ds4_iq.cu DS4_IQ_SWITCH / ds4_tq.cu / ds4_gguf.cu"),
+    "routed down": (FUSED_DOWN, "ds4_iq.cu DS4_IQ_DOWN_SWITCH / ds4_tq.cu / ds4_gguf.cu"),
 }
 DENSE = {"attn_q_a", "attn_q_b", "attn_kv", "attn_output_a", "attn_output_b", "attn_compressor_kv", "attn_compressor_gate",
          "indexer.attn_q_b", "indexer.attn_k", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "engram_kv", "engram_wkv"}
@@ -121,7 +123,7 @@ def split_name(name: str):
 
 def role_of(part: str) -> str:
     if part in ROUTED:
-        return "routed expert"
+        return "routed down" if part == "ffn_down_exps" else "routed gate/up"
     if part in DENSE or part == "output":
         return "dense"
     return {"token_embd": "embedding", "engram_embd": "engram table"}.get(part, "float")
@@ -244,12 +246,8 @@ class Check:
             role, tname = role_of(part), type_name(typ)
             allowed, where = ROLE_TYPES[role]
             if tname not in allowed:
-                why = ""
-                if part in ROUTED and tname in ("Q5_K", "Q6_K"):
-                    why = (" (iq::supported() lists it, so the engine loads it, but the kernel call returns false; %s is "
-                           "for dense matrices only)" % tname)
-                self.bad("%s: %s %s has no reader in %s%s - requantize this tensor to one of %s" %
-                         (name, role, tname, where, why, ", ".join(sorted(allowed))))
+                self.bad("%s: %s %s has no reader in %s - requantize this tensor to one of %s" %
+                         (name, role, tname, where, ", ".join(sorted(allowed))))
             if typ in PG.TYPES and dims[0] % PG.TYPES[typ][1]:
                 self.bad("%s: rows of %d are not whole %s blocks of %d" % (name, dims[0], tname, PG.TYPES[typ][1]))
 
@@ -310,6 +308,11 @@ class Check:
                  "a positive number")
         for k, key in LISTS.items():
             want("%s.%s" % (ARCH, key), g[k] or None, g[k] and all(type(x) is int for x in g[k]), "a list of integers")
+            if k != "compress_ratios" and g[k] and type(nl) is int:   # (the engine drops a layer it does not have in silence)
+                out = [x for x in g[k] if type(x) is int and not 0 <= x < nl]
+                if out:
+                    self.bad("metadata: %s.%s names layers %s, the trunk has layers 0 to %d: the header is damaged or of "
+                             "another model" % (ARCH, key, out, nl - 1))
         # (geometry() itself puts a default for these two)
         clamp, eos = self.kv.get(ARCH + ".swiglu_clamp_exp"), self.kv.get("tokenizer.ggml.eos_token_id")
         want(ARCH + ".swiglu_clamp_exp", clamp, isinstance(clamp, list) and clamp
@@ -385,13 +388,13 @@ class Check:
         for part in ROUTED:
             t = self.tensors.get("blk.%d.%s.weight" % (il, part))
             tname = type_name(t[0]) if t else None
-            if tname not in FUSED:
+            if tname not in ROLE_TYPES[role_of(part)][0]:
                 continue   # reported by need() or types()
             k, n = (FF, D) if part == "ffn_down_exps" else (D, FF)
-            block = 256 if tname in FUSED_IQ else 128 if tname in FUSED_TQ else 64
-            if k % block or n % 64 or (tname == "MXFP4" and D > 8192):
-                self.bad("blk.%d.%s.weight: %d x %d does not fit the fused %s kernel (inputs in %ds, outputs in 64s%s)" %
-                         (il, part, k, n, tname, block, ", at most 8192 wide" if tname == "MXFP4" else ""))
+            block = 128 if tname in FUSED_TQ else 64 if tname == "MXFP4" else 256
+            if k % block or n % 64 or max(k, n) > MAX_WIDTH:
+                self.bad("blk.%d.%s.weight: %d x %d does not fit the fused %s kernel (inputs in %ds, outputs in 64s, at most "
+                         "%d wide)" % (il, part, k, n, tname, block, MAX_WIDTH))
 
     def engram(self, g):
         a = ARCH + ".engram."

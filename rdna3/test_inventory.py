@@ -142,32 +142,53 @@ class Inventory(unittest.TestCase):
                     self.retype(exps(kind), typ)
                 self.assertEqual(self.problems(), [])
 
+    def test_routed_q4_k_with_q6_k_down(self):
+        for kind, typ in (("gate", "Q4_K"), ("up", "Q4_K"), ("down", "Q6_K")):
+            self.retype(exps(kind), typ)
+        self.assertEqual(self.problems(), [])
+        rc, out = self.run_main(self.dir / "model.gguf")
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"routed down +Q6_K +1 tensors +ok")
+
+    def test_q4_k_float_roles_and_engram_table(self):
+        floats = {n: dims for n, (_, dims) in self.t.items() if CI.role_of(CI.split_name(n)[1]) == "float"}
+        whole = [n for n, dims in floats.items() if dims[0] % 256 == 0]
+        self.assertIn("blk.0.indexer.proj.weight", whole)   # f16raw(); the others f32()
+        for name in [*whole, "blk.1.engram_embd.weight"]:
+            with self.subTest(name):
+                self.kv, self.t = model()
+                self.retype(name, "Q4_K")
+                self.assertEqual(self.problems(), [])
+        self.kv, self.t = model()
+        self.retype("blk.0.attn_sinks.weight", "Q4_K")   # 2 values
+        self.rejected("blk.0.attn_sinks.weight", "not whole Q4_K blocks")
+
     def test_file_name_does_not_decide(self):
         self.assertEqual(self.problems("model-Q6_K.gguf"), [])
         self.kv["general.file_type"] = 19   # says IQ2_XXS
-        self.retype(exps("down"), "Q6_K")
-        self.rejected(exps("down"), "Q6_K", name="model-IQ2_XXS.gguf")
+        self.retype(exps("down"), "Q5_K")
+        self.rejected(exps("down"), "Q5_K", name="model-IQ2_XXS.gguf")
 
     def test_cli_tells_dense_q6_k_from_routed(self):
         rc, out = self.run_main(write(self.dir / "m.gguf", self.kv, self.t))
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, r"dense +Q6_K +\d+ tensors +ok")
         self.assertIn("PASS", out)
-        self.retype(exps("down"), "Q6_K")
+        for kind in ("gate", "up", "down"):
+            self.retype(exps(kind), "Q6_K")
         rc, out = self.run_main(write(self.dir / "m.gguf", self.kv, self.t))
         self.assertEqual(rc, 1, out)
         self.assertRegex(out, r"dense +Q6_K +\d+ tensors +ok")
-        self.assertRegex(out, r"routed expert +Q6_K +1 tensors +NOT SUPPORTED")
+        self.assertRegex(out, r"routed gate/up +Q6_K +2 tensors +NOT SUPPORTED")
+        self.assertRegex(out, r"routed down +Q6_K +1 tensors +ok")
         self.assertNotIn("PASS", out)
 
     # ---- routed experts
 
     def test_routed_q5_k_q6_k(self):
+        self.retype(exps("down", 1), "Q5_K")
+        self.rejected(exps("down", 1), "routed down Q5_K", "requantize")
         for typ in ("Q5_K", "Q6_K"):
-            with self.subTest(typ + " down"):
-                self.kv, self.t = model()
-                self.retype(exps("down", 1), typ)
-                self.rejected(exps("down", 1), "routed expert " + typ, "requantize")
             with self.subTest(typ + " gate/up"):
                 self.kv, self.t = model()
                 self.retype(exps("gate"), typ)
@@ -183,6 +204,8 @@ class Inventory(unittest.TestCase):
         self.retype(exps("gate"), "MXFP4")
         self.retype(exps("up"), "MXFP4")
         self.rejected("blk.0:", "MXFP4 does not mix")
+        self.retype(exps("down"), "Q6_K")
+        self.rejected("blk.0:", "MXFP4 does not mix")
 
     def test_missing_expert_tensor(self):
         for kind in ("gate", "up", "down"):
@@ -192,12 +215,19 @@ class Inventory(unittest.TestCase):
                 self.rejected(exps(kind), "missing")
 
     def test_expert_shape_the_kernel_cannot_take(self):
-        self.kv[A + "expert_feed_forward_length"] = 128   # down's inputs: less than one 256-value block
-        for n, (typ, dims) in self.t.items():
-            if "exps" in n or "shexp" in n:
-                self.t[n] = ("Q8_0" if "shexp" in n else typ, [128 if d == FF else d for d in dims])
-        got = self.problems()
-        self.assertTrue(any("does not fit the fused Q3_K kernel" in p for p in got), got)
+        def width(ff):
+            self.kv, self.t = model()
+            self.retype(exps("down", 1), "Q6_K")
+            self.kv[A + "expert_feed_forward_length"] = ff
+            for n, (typ, dims) in self.t.items():
+                if "exps" in n or "shexp" in n:
+                    self.t[n] = ("Q8_0" if "shexp" in n else typ, [ff if d == FF else d for d in dims])
+            return self.problems()
+        got = width(128)   # down's inputs: less than one 256-value block
+        for typ in ("Q3_K", "Q6_K"):
+            self.assertTrue(any("does not fit the fused %s kernel" % typ in p for p in got), got)
+        self.assertEqual(width(8192), [])
+        self.assertEqual(len(width(8192 + 256)), 6)   # every routed matrix, whatever its type
 
     def test_fused_list_matches_the_source(self):
         ids = dict(re.findall(r"\bk(I?Q\w+) = (\d+)", (ROOT / "src/dsv41/ds4_iq.cuh").read_text()))
@@ -205,6 +235,18 @@ class Inventory(unittest.TestCase):
         body = src[src.index("#define DS4_IQ_SWITCH"):]
         cases = re.findall(r"case k(\w+): F\(", body[:body.index("default")])
         self.assertEqual({CI.PG.TYPES[int(ids[c])][0] for c in cases}, CI.FUSED_IQ)
+        body = src[src.index("#define DS4_IQ_DOWN_SWITCH"):]
+        self.assertEqual(re.findall(r"F\(k(\w+)\)", body[:body.index("while (false)")]), sorted(CI.FUSED_DOWN - CI.FUSED))
+        self.assertIn("constexpr int kMaxEmbd = %d;" % CI.MAX_WIDTH, (ROOT / "src/dsv41/ds4_gguf.cu").read_text())
+
+    def test_float_and_engram_lists_match_the_source(self):
+        src = (ROOT / "src/dsv41/ds4_model.cu").read_text()
+        for start, end, role in (("bool f32(Dev& d", "bool f16raw(", "float"), ("bool f16raw(", "size_t mat_bytes(", "float"),
+                                 ("if (tw->dtype == \"MXFP8\")", "engram.embed.scale", "engram table")):
+            with self.subTest(start):
+                body = src[src.index(start):]
+                read = set(re.findall(r'dtype [!=]= "(\w+)"', body[:body.index(end)]))
+                self.assertEqual(read, CI.ROLE_TYPES[role][0])
 
     # ---- the other roles
 
@@ -280,6 +322,22 @@ class Inventory(unittest.TestCase):
         self.kv, self.t = model()
         self.kv[A + "attention.compress_ratios"] = [4, 8]
         self.rejected("layer 1", "KV source")
+
+    def test_source_layers_out_of_bounds(self):
+        for key in ("attention.indexer.source_layers", "attention.kv_source_layers"):
+            for bad in (-1, 2, 99):
+                with self.subTest(key=key, layer=bad):
+                    self.kv, self.t = model()
+                    self.kv[A + key] = [0, bad]
+                    self.rejected(A + key, "[%d]" % bad, "0 to 1")
+                    rc, out = self.run_main(self.dir / "model.gguf")
+                    self.assertEqual(rc, 1)
+                    self.assertNotIn("PASS", out)
+        self.kv, self.t = model()
+        self.kv[A + "attention.indexer.source_layers"] = [0, 1]   # the last layer is in bounds
+        self.t["blk.1.indexer.attn_q_b.weight"] = self.t["blk.0.indexer.attn_q_b.weight"]
+        self.t["blk.1.indexer.proj.weight"] = self.t["blk.0.indexer.proj.weight"]
+        self.assertEqual(self.problems(), [])
 
     def test_no_candidate_source(self):
         self.kv[A + "attention.indexer.candidate_source_layer"] = -1

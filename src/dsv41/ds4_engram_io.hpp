@@ -10,6 +10,7 @@
 // in the prompt or later) is a copy, not a read.  The rows are the file's bytes either way, so the output is the same.
 #pragma once
 
+#include "ds4_gguf_cpu.hpp"
 #include "ds4_os.hpp"
 
 #include <algorithm>
@@ -93,6 +94,7 @@ private:
 /// One row to fetch: its bytes to dst, its scales to scales.  mx8: n bytes at off of a file, [scale, 32 codes] blocks
 /// (a GGUF's MXFP8 row); else n row bytes at off and n2 scale bytes at off2 of file2 (two reads; n2 0: none - a GGUF's
 /// Q6_K or IQ4_NL row, their scales inside their n bytes: 210 a 256 values, 18 a 32).
+/// q4k: the n bytes are a ggml Q4_K row of that many values, written to dst as F32 (ggml's to_float; no scales).
 struct EgRead {
     int file = -1;
     uint64_t off = 0;
@@ -104,6 +106,10 @@ struct EgRead {
     uint64_t off2 = 0;
     uint32_t n2 = 0;
     uint64_t key = 0;
+    int q4k = 0;
+    /// what a row of hd values puts at dst and at scales
+    size_t dst_bytes(int hd) const { return (size_t) hd * (q4k > 0 ? 4 : 1); }
+    size_t scale_bytes(int hd) const { return q4k > 0 ? 0 : (size_t) hd / 32; }
 };
 
 /// A batch of rows (one Engram layer of a window): reads, the other places a row read once goes, and its state.
@@ -221,6 +227,7 @@ private:
                     if (!ok || std::memcmp(ref.data(), src, r.n) != 0) ++check_bad_;
                     ++check_n_;
                 }
+                if (r.q4k > 0) return gguf::gg_row_to_f32(12, src, r.q4k, (float*) r.dst);
                 if (!r.mx8) {   // (a GGUF's Q6_K / IQ4_NL row: its bytes as they are, the scales inside)
                     std::memcpy(r.dst, src, r.n);
                     return true;
@@ -239,6 +246,10 @@ private:
         };
         const os::fd_t f = fd(r.file);
         if (f == os::kBadFd) return false;
+        if (r.q4k > 0) {
+            buf.resize(r.n);
+            return os::pread_full(f, buf.data(), r.n, r.off) && gguf::gg_row_to_f32(12, buf.data(), r.q4k, (float*) r.dst);
+        }
         if (!r.mx8) {
             if (!os::pread_full(f, r.dst, r.n, r.off)) return false;
             if (r.n2 == 0) return true;
