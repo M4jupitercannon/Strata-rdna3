@@ -4,6 +4,7 @@
 // ggml's (ggml-common.h, MIT, third_party/ggml/LICENSE); the sign and grid tricks are llama.cpp's vecdotq.cuh.
 #include "ds4_iq.cuh"
 #include "ds4_numerics.cuh"
+#include "ds4_q6k.cuh"
 
 #include <cuda_fp16.h>
 #if !defined(STRATA_USE_HIP)
@@ -46,9 +47,9 @@ template <> struct Ty<kIQ1_M> { static constexpr int B = 56, TAB = 2048, MIN = 0
 template <> struct Ty<kIQ4_NL> { static constexpr int B = 18, TAB = 16, MIN = 0; };
 template <> struct Ty<kQ2_K> { static constexpr int B = 84, TAB = 0, MIN = 1; };
 template <> struct Ty<kQ3_K> { static constexpr int B = 110, TAB = 0, MIN = 0; };
-// the dense matrices' 5- and 6-bit K-quants (GEMV only: ds4_iq's mv; not an expert type)
+// Dense K-quants. Q6_K also has routed down kernels.
 template <> struct Ty<kQ5_K> { static constexpr int B = 176, TAB = 0, MIN = 1; };
-template <> struct Ty<kQ6_K> { static constexpr int B = 210, TAB = 0, MIN = 0; };
+template <> struct Ty<kQ6_K> { static constexpr int B = kQ6kBytes, TAB = 0, MIN = 0; };
 // MXFP4 (ds4_gguf.cu's own kernels everywhere else): a block of 32 values, an E8M0 scale then 16 code bytes; the light
 // sets take it too
 constexpr int kMXFP4 = 39;
@@ -57,7 +58,7 @@ template <int T> constexpr int kQK = T == kMXFP4 || T == kIQ4_NL ? 32 : 256;   /
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
                   sizeof(block_iq3_xxs) == 98 &&
                   sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 && sizeof(block_q4_K) == 144 &&
-                  sizeof(block_q2_K) == 84 && sizeof(block_q3_K) == 110 && sizeof(block_iq1_s) == 50 &&
+                  sizeof(block_q6_K) == kQ6kBytes && sizeof(block_q2_K) == 84 && sizeof(block_q3_K) == 110 && sizeof(block_iq1_s) == 50 &&
                   sizeof(block_iq1_m) == 56 && sizeof(block_iq4_nl) == 18,
               "ggml's block sizes");
 
@@ -478,6 +479,9 @@ __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, in
         const uint8_t* qs = b + 16 + 32 * (ib >> 1) + 8 * p;
 #pragma unroll
         for (int j = 0; j < 8; ++j) w[j] = d1 * (float) ((ib & 1) ? qs[j] >> 4 : qs[j] & 15) - m1;
+    } else if constexpr (T == kQ6_K) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) w[j] = q6k_value(b, 32 * ib + 8 * p + j);
     } else if constexpr (T == kQ2_K) {
         const int n = ib >> 2, jj = ib & 3;
         const int c = b[8 * n + 2 * jj + (p >> 1)];
@@ -485,7 +489,8 @@ __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, in
         const uint8_t* qs = b + 16 + 32 * n + 8 * p;
 #pragma unroll
         for (int j = 0; j < 8; ++j) w[j] = dl * (float) ((qs[j] >> (2 * jj)) & 3) - ml;
-    } else {   // Q3_K
+    } else {
+        static_assert(T == kQ3_K, "missing prompt tile decoder");
         const int n = ib >> 2, jj = ib & 3;
         const float dl = h2f(b + 108) * (float) q3k_scale(b + 96, 8 * n + 2 * jj + (p >> 1));
         const uint8_t* qs = b + 32 + 32 * n + 8 * p;
@@ -1115,6 +1120,13 @@ bool tc_ok() {   // as ds4_gguf.cu's: sm_70 and later, STRATA_DS4_NO_TC=1 keeps 
         default: return false;       \
     }
 
+// Down has one more format than gate/up. Keep token, light and tiled dispatch in sync.
+#define DS4_IQ_DOWN_SWITCH(t, F)      \
+    do {                              \
+        if ((t) == kQ6_K) { F(kQ6_K); } \
+        else DS4_IQ_SWITCH(t, F)      \
+    } while (false)
+
 // CUDA: a persistent grid (the resident blocks of the device, split over the groups), each block looping over row tiles with
 // its codebook loaded once; HIP keeps the full grid (one tile a block)
 template <auto Kernel>
@@ -1261,7 +1273,7 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
             return true;
         }
 #define LD_(T) launch_light<T, false>(a, *b, s)
-        DS4_IQ_SWITCH(a.td, LD_)
+        DS4_IQ_DOWN_SWITCH(a.td, LD_);
 #undef LD_
     }
     return true;
@@ -1330,17 +1342,15 @@ bool dequant_rows(int type, const void* raw, size_t ld, int k, int n, uint16_t* 
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool supported(int t) {
-    // the types the kernels below are instantiated for (DS4_IQ_SWITCH + the trellis ones + the dense K-quants)
-    switch (t) {
-        case kIQ2_XXS: case kIQ2_XS: case kIQ2_S: case kIQ3_XXS: case kIQ3_S: case kIQ4_XS:
-        case kIQ1_S: case kIQ1_M: case kIQ4_NL:
-        case kQ4_K: case kQ5_K: case kQ6_K: case kQ2_K: case kQ3_K:
-            return true;
-        default:
-            return is_tq(t);
-    }
+bool expert_supported(int t, bool down) {
+    if (is_tq(t)) return true;
+#define COVERED_(T) return true
+    if (down) DS4_IQ_DOWN_SWITCH(t, COVERED_);
+    DS4_IQ_SWITCH(t, COVERED_)
+#undef COVERED_
 }
+
+bool supported(int t) { return t == kQ5_K || expert_supported(t, true); }
 
 bool known(int t) { return block_bytes(t) > 0; }
 
@@ -1409,7 +1419,7 @@ bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {
     if (is_tq(a.td)) return tq::down(a, groups, ne_max, s);
     if (a.n_ff % 256 != 0 || a.n_embd % (kWarps * kDnRW) != 0) return false;
 #define DN_(T) dn_ne<T>(a, groups, ne_max, s)
-    DS4_IQ_SWITCH(a.td, DN_)
+    DS4_IQ_DOWN_SWITCH(a.td, DN_);
 #undef DN_
     return true;
 }
@@ -1450,7 +1460,7 @@ bool set_down(const SetArgs& a, cudaStream_t s) {
     }
     const dim3 grid((unsigned) ((a.max_rows + BM - 1) / BM), (unsigned) (a.n_embd / BN), (unsigned) a.n_exp);
 #define SD_(T) launch_set<T, false>(t, grid, s)
-    DS4_IQ_SWITCH(a.td, SD_)
+    DS4_IQ_DOWN_SWITCH(a.td, SD_);
 #undef SD_
     return true;
 }

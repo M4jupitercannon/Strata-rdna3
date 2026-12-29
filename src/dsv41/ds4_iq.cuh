@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Peasant Smith and the Project Maya contributors (MIT; https://github.com/mw00/project-maya, v1.1.17).
 // Ported into Strata (third_party/project-maya/NOTICE.md, LICENSE); changes are in the git history of this file.
 // src/ds4/ds4_iq.cuh - a GGUF's routed experts in ggml's low-bit block types on the device for maya-ds4: the i-quants
-// IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and the K-quants Q2_K, Q3_K, Q4_K (256 values a block, ggml's layouts:
+// IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and the K-quants Q2_K, Q3_K, Q4_K and Q6_K down (256 values a block, ggml's layouts:
 // ggml-common.h, llama.cpp MIT).  ds4_gguf.cu sends an expert layer here when its experts are not MXFP4
 // (x3::ExpertLayout::fmt kFmtMXFP4 with K[r] = role r's ggml type; K[r] == kTypeMXFP4: ds4_gguf.cu's own kernels).
 //
@@ -19,7 +19,7 @@
 namespace strata::ds4::gguf::iq {
 
 // ggml type ids
-constexpr int kQ5_K = 13, kQ6_K = 14;   // (the dense matrices' K-quants, GEMV only)
+constexpr int kQ5_K = 13, kQ6_K = 14;   // Q5_K is dense only. Q6_K also supports routed down.
 constexpr int kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18, kIQ1_S = 19,
               kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29;
 
@@ -32,7 +32,9 @@ constexpr int tq_kbits(int type) {
 }
 constexpr bool is_tq(int type) { return tq_kbits(type) > 0; }
 
-/// Whether the device kernels take this ggml type.
+/// Fused experts have a narrower type list than dense matrices.
+bool expert_supported(int type, bool down);
+/// Whether the device has a matrix-vector kernel for this ggml type.
 bool supported(int type);
 /// Whether the type's block layout is known (its row bytes can be computed).  It covered more than supported() while
 /// IQ1_S, IQ1_M and IQ4_NL had no device kernel; they have one now, so both take the same types.

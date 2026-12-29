@@ -22,24 +22,19 @@
 namespace strata::ds4 {
 namespace {
 
-// The ggml block types the device kernels take (ds4_iq.cu's Ty<> / DS4_IQ_SWITCH + ds4_gguf.cu's MXFP4).  A name here
-// and not in the pack's tensor list is fine; a tensor whose type is not here is the CPU lane's (ggml-cpu's row dots).
-// It was a copy of the supported() switch and fell behind when IQ1_S, IQ1_M and IQ4_NL got kernels (2026-10-23), so it is
-// now the switch itself, by type name.
-
-bool device_type(const std::string& t) {
-    static const std::set<std::string> ok = [] {
-        std::set<std::string> s = {"MXFP4", "TQK6", "TQK7", "TQK5X", "TQK4X", "TQK5T", "TQK4T"};   // ds4_gguf.cu / trellis
-        for (int ty = 0; ty < 64; ++ty) {
-            const char* n = gguf::iq::name(ty);
-            if (n && std::strcmp(n, "?") != 0 && gguf::iq::supported(ty)) s.insert(n);
-        }
-        return s;
+// Keep dense-only types out of the routed expert map, even for host-resident
+// experts. Prefill can stream them through the device's fused kernels.
+bool device_type(const std::string& t, int role = -1) {
+    if (t == "MXFP4") return true;
+    static const std::map<std::string, int> types = [] {
+        std::map<std::string, int> ids;
+        for (int ty = 0; ty <= gguf::iq::kTQK4T; ++ty)
+            if (gguf::iq::supported(ty)) ids.emplace(gguf::iq::name(ty), ty);
+        return ids;
     }();
-    return ok.count(t) != 0;
+    const auto it = types.find(t);
+    return it != types.end() && (role < 0 || gguf::iq::expert_supported(it->second, role == 2));
 }
-// The types the dense path reads as they are (ds4_gguf.cu: BF16 / F32 / MXFP8 rows, Q8_0 rows; ds4_iq's GEMV for the
-// K-quants is the same device support as the experts').
 bool dense_type(const std::string& t) {
     return t == "BF16" || t == "F32" || t == "F16" || t == "MXFP8" || t == "Q8_0" || device_type(t);
 }
@@ -178,10 +173,12 @@ int pack_info(const std::string& dir, std::FILE* out) {
                 } else if (it->second.dtype != r.type[k] || it->second.bytes != r.bytes[k]) {
                     r.mixed = true;
                 }
-                if (e == 0) {
-                    ++type_count[it->second.dtype];
-                    if (!device_type(it->second.dtype)) no_kernel.insert("layer " + std::to_string(il) + " " + role[k] + " " + it->second.dtype);
+                if (!device_type(it->second.dtype, k)) {
+                    std::fprintf(out, "pack-info: %s%lld.%s: no fused expert kernel for %s\n",
+                                 pre.c_str(), e, role[k], it->second.dtype.c_str());
+                    return 1;
                 }
+                if (e == 0) ++type_count[it->second.dtype];
             }
         }
         r.n = (int) ne;

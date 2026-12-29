@@ -651,7 +651,6 @@ struct Layer {
     x3::ExpertLayout lay;
     size_t blob = 0;                            // bytes of one expert's blob
     int n_vram = 0;
-    bool cpu_only = false;   // a role's type has no device kernel: every expert of this layer is the CPU lane's
     uint8_t* vram_base = nullptr;
     std::vector<int> slot;                      // expert -> VRAM slot or -1
     std::vector<int> ram;                       // expert -> RAM-tier slot or -1 (a GGUF's in-place experts; empty: none)
@@ -1673,17 +1672,14 @@ struct Model::Impl {
             return false;
         }
         l.blob = off;
-        // a type the device kernels do not take (none of the i-quants now: gg::type_on_device lists them): the layer stays on the CPU lane, where
-        // ggml-cpu's row dots read it - one warning, then the placement code keeps it out of VRAM
-        for (int r = 0; r < 3; ++r)
-            if (!gg::type_on_device(l.lay.K[r])) {
-                l.cpu_only = true;
-                std::fprintf(stderr,
-                             "ds4: layer %d %s is %s: no GPU kernel for it, its experts stay on the CPU lane "
-                             "(ggml-cpu's rows; VRAM tier: none)\n", l.il, r == 2 ? "down" : "gate/up",
-                             gg::type_name(l.lay.K[r]));
-                break;
+        // Even host-resident experts stream to the device for chunked prefill.
+        for (int r = 0; r < 3; ++r) {
+            const int ty = gg::expert_type(l.lay, r);
+            if (!gg::type_on_device(ty, r == 2)) {
+                err = P + parts[r] + ": no fused expert kernel for " + gg::type_name(ty);
+                return false;
             }
+        }
         return true;
     }
     const uint8_t* mx_mat(const Layer& l, int e, int r) const {   // expert e's matrix r: its RAM-tier slot, else the file's
@@ -3535,9 +3531,15 @@ struct Model::Impl {
                     cudaEventRecord(ek.e0, d.st);
                 }
                 if (sa.lay.fmt == gg::kFmtMXFP4) {
-                    gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
+                    if (!gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st)) {
+                        err = l.name + "GGUF set_gate_up failed";
+                        return false;
+                    }
                     if (ekp) cudaEventRecord(ek.e1, d.st);
-                    gg::set_down(sa, c.h16, FF, c.y, D, d.st);
+                    if (!gg::set_down(sa, c.h16, FF, c.y, D, d.st)) {
+                        err = l.name + "GGUF set_down failed";
+                        return false;
+                    }
                 } else {
                     x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
                     if (ekp) cudaEventRecord(ek.e1, d.st);
@@ -3837,14 +3839,10 @@ struct Model::Impl {
                 }
             double want = 0;
             for (const Layer& l : L)
-                if (l.grp == (int) gi && !l.mtp && !l.cpu_only) want += (double) ucount(l) * l.n_exp;
+                if (l.grp == (int) gi && !l.mtp) want += (double) ucount(l) * l.n_exp;
             const double frac = want > 0 ? std::min(1.0, std::max(0.0, budget_t) / want) : 0.0;
             for (Layer& l : L) {
                 if (l.grp != (int) gi || l.mtp) continue;
-                if (l.cpu_only) {   // (its type has no device kernel: the CPU lane reads every expert of it)
-                    l.n_vram = 0;
-                    continue;
-                }
                 l.n_vram = std::min(l.n_exp, (int) std::floor(frac * l.n_exp));
                 // never more than fits: the floor of each layer's share can still round up the total
                 while (l.n_vram > 0 && (double) ucount(l) * l.n_vram > budget) --l.n_vram;
@@ -3854,7 +3852,7 @@ struct Model::Impl {
                 if (l.grp == (int) gi) used += (double) ucount(l) * l.n_vram;
             // what the floors left: whole experts, layer by layer
             for (Layer& l : L) {
-                if (l.grp != (int) gi || l.cpu_only) continue;
+                if (l.grp != (int) gi) continue;
                 while (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget) {
                     ++l.n_vram;
                     used += (double) ucount(l);
@@ -3893,6 +3891,18 @@ struct Model::Impl {
             } else {
                 l.n_vram = l.n_slots;
                 l.spare_vram = -1;
+            }
+            // Validate the host path before a miss could turn into a zero output.
+            if (l.n_vram < l.n_exp && l.lay.fmt == gg::kFmtMXFP4 && l.lay.K[2] == gg::iq::kQ6_K) {
+                gg::IqCpu fm;
+                if (!gg::iq_cpu_fmt(l.lay.K[0], l.lay.K[2], g.dim, g.ff, fm, err)) {
+                    err = l.name + "Q6_K down needs CPU expert support: " + err;
+                    return false;
+                }
+                if (fm.act_bytes > (size_t) g.dim * 4 || fm.h_bytes > (size_t) g.dim * 4) {
+                    err = l.name + "Q6_K down exceeds CPU activation scratch";
+                    return false;
+                }
             }
             for (int i = 0; i < l.n_vram; ++i) l.slot[(size_t) order[(size_t) i]] = i;
             for (int m = 0; m < l.nm && l.n_slots > 0; ++m) {
@@ -8789,13 +8799,21 @@ struct Model::Impl {
                 const bool mx = lay.fmt == gg::kFmtMXFP4;
                 if (zc_stage_buf != nullptr && l.zc_tab != nullptr)   // (the store's experts copied to VRAM at the PCIe rate first)
                     zc_stage(d.plan_ptr, d.ridx, l.zc_tab, l.k_exp, zc_stage_buf, zc_stride, l.blob, s);
-                if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
-                else x3::moe_gate_up(ma, d.x, d.xg, s);
+                if (mx) {
+                    if (!gg::moe_gate_up(ma, d.x, d.xg, s)) {
+                        err = l.name + "GGUF moe_gate_up failed";
+                        return false;
+                    }
+                } else x3::moe_gate_up(ma, d.x, d.xg, s);
                 prof_mark(d, 3);
                 if (lead) wait_seq(&resps[slot].seq, sq, s);
                 prof_mark(d, 4);
-                if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
-                else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                if (mx) {
+                    if (!gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s)) {
+                        err = l.name + "GGUF moe_down failed";
+                        return false;
+                    }
+                } else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
             } else {   // each distinct expert read once for the window's tokens
                 gf::MoeWin mw;
                 mw.plan_ptr = d.plan_ptr;
@@ -8832,7 +8850,7 @@ struct Model::Impl {
                 wa.n_ff = FF;
                 wa.limit = g.lim;
                 if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
-                    err = "exl3 win_experts failed";
+                    err = l.name + "win_experts failed";
                     return false;
                 }
             }

@@ -50,8 +50,8 @@ int type_block(int type);
 /// The type's name (ggml's), "?" when unknown.
 const char* type_name(int type);
 /// Whether the device kernels take this type (MXFP4 is its own path; the i-quants and K-quants ds4_iq.cu instantiates).
-/// A false here with a layout known to type_row_bytes() means the CPU lane reads it and it must not enter the VRAM tier.
-bool type_on_device(int type);
+/// The down role also accepts Q6_K. A dense GEMV alone is insufficient for a routed expert.
+bool type_on_device(int type, bool down);
 
 /// The per-stream scratch of the MXFP4 experts on the current device (once per stream, as x3::prepare).
 bool prepare(cudaStream_t s);
@@ -67,13 +67,13 @@ x3::Mat view(const x3::Mat& m, int c0, int nc);
 void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
 
 /// x3::moe_gate_up / moe_down / win_experts / set_gate_up / set_down for a GGUF's experts (lay.fmt == kFmtMXFP4; the
-/// roles' types in lay.K, see expert_type).
-void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
-void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
+/// roles' types in lay.K, see expert_type). False on unsupported dispatch or launch failure.
+bool moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
+bool moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
 bool win_experts(const x3::WinArgs& a, cudaStream_t s);
-void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
+bool set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s);
-void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s);
+bool set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s);
 
 /// Launch failures of these kernels since the process started (each is also printed).
 int launch_errors();
