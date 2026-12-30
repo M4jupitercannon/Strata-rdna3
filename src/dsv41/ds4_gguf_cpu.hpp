@@ -7,7 +7,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace strata::ds4::gguf {
 
@@ -51,6 +53,12 @@ bool gg_cpu_type(int type);
 /// One row of a GGUF block type (Q4_K / Q5_K / Q6_K / Q8_0 / any type ggml has a to_float for) -> k values as BF16
 /// (round to nearest even), the host embedding's format.  False: ggml has no decode for this type.
 bool gg_row_to_bf16(int type, const uint8_t* row, int k, uint16_t* out);
+/// The same row as F32, ggml's to_float unrounded.
+bool gg_row_to_f32(int type, const uint8_t* row, int k, float* out);
+constexpr size_t kQ4kBytes = 144;   // a ggml Q4_K superblock: 256 values
+/// A Q4_K tensor of `bytes` bytes -> v (F32): read(offset, n, dst) fetches its bytes, at most 64 superblocks a call.
+bool gg_q4k_values(size_t bytes, const std::function<bool(size_t, size_t, uint8_t*)>& read, std::vector<float>& v,
+                   std::string& err);
 bool gg_cpu_fmt(int tg, int td, int n_embd, int n_ff, IqCpu& f, std::string& err);
 void gg_cpu_quant(int act, const float* x, int k, void* dst);
 void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt, float* const* ff,

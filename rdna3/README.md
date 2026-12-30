@@ -133,6 +133,10 @@ D=$PWD/../Strata-data     # models/, packs/, mtp/: an absolute path
 ./setup.sh --setup --build --backend hip --family unsloth --model UD-Q4_K_XL --vision cpu --data-dir $D --no-start --yes
 ```
 
+The DeepSeek-V4.1 engine (`strata-dsv41`) is a separate binary: `rdna3/build_dsv41_gfx1100.sh --verify` builds it for
+gfx1100 with ROCm 7.1.0 and checks the file (not run on a GPU by this script). Packing and launching it on eight W7900D:
+[`launch_dsv41_flash1214.md`](launch_dsv41_flash1214.md).
+
 Already have the GGUFs? Put them, under their original names, in `$D/models/IQ3_S/`, `$D/models/unsloth-UD-IQ4_XS/`
 and `$D/models/unsloth-UD-Q4_K_XL/` before running setup (it then only checks that each file is whole), and compare
 them with [`SHA256SUMS`](SHA256SUMS). `--gguf-dir` also works for running the model with `./setup.sh`, but

@@ -1296,6 +1296,11 @@ __global__ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const ui
             out[(size_t) r * hd + e] = iq4nl_value(rows + (size_t) r * hd + (size_t) (e / 32) * 18, e % 32);
         return;
     }
+    if (fmt == 4) {   // (a Q4_K table's rows, F32 already: the host decoded them)
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            out[(size_t) r * hd + e] = ((const float*) rows)[(size_t) r * hd + e];
+        return;
+    }
     for (int e = threadIdx.x; e < hd; e += blockDim.x) {
         const float hv = e4m3_value(rows[(size_t) r * hd + e]);
         const uint8_t sb = scales[(size_t) r * (hd / 32) + e / 32];
@@ -1713,6 +1718,11 @@ __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_
     if (fmt == 2) {   // (ggml IQ4_NL blocks at the row's start, their scales inside)
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = iq4nl_value(rows + (size_t) (e / 32) * 18, e % 32);
+        return;
+    }
+    if (fmt == 4) {   // (a Q4_K table's rows, F32 already: the host decoded them)
+        const float* v = (const float*) (src + (size_t) t * per) + (size_t) c * hd;
+        for (int e = threadIdx.x; e < hd; e += blockDim.x) out[(size_t) r * hd + e] = v[e];
         return;
     }
     for (int e = threadIdx.x; e < hd; e += blockDim.x) {

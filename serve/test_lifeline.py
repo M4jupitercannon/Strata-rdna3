@@ -136,6 +136,21 @@ class Lifeline(unittest.TestCase):
     def test_the_portable_watcher_ends_the_child_when_the_server_is_killed(self):
         self.assertEqual(self._killed_parent_takes_the_child(STRATA_LIFELINE="watcher"), "watcher")
 
+    @unittest.skipUnless(POSIX, "the portable watcher is the POSIX path")
+    def test_the_portable_watcher_knows_the_child_in_another_state(self):
+        from serve import lifeline
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        os.kill(child.pid, signal.SIGSTOP)                      # watched while stopped ("T"), ended while asleep ("S")
+        os.waitpid(child.pid, os.WUNTRACED)
+        lifeline._watch(child)
+        os.kill(child.pid, signal.SIGCONT)
+        watcher = lifeline._watchers.pop(child.pid)
+        self.addCleanup(watcher.wait)
+        watcher.stdin.close()                                   # what the server's death does
+        self.assertEqual(child.wait(timeout=15), -signal.SIGTERM)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_PDEATHSIG is Linux")
     def test_a_child_started_on_a_request_thread_outlives_that_thread_but_not_the_server(self):
         proc, info = self.launch("thread")

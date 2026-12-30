@@ -499,6 +499,10 @@ class SessionRefused(ValueError):
         return self.STATUS[self.kind]
 
 
+class WrongEngine(EngineDied):
+    """The engine started, but is not the kind strict_dsv41 asks for: starting it again would not change that."""
+
+
 class EngineStuck(RuntimeError):
     """The engine process did not end after QUIT, terminate and kill: the server keeps it (and says so) rather than
     reporting its GPU and RAM as given back."""
@@ -1194,6 +1198,7 @@ class StrataEngine:
     testing = False                      # the start-up self-test runs
     ctl_held_by = None                   # the thread that holds the control lines for a job of the server's own (vram)
     gen = 0                              # which engine process this is (__init__ counts them)
+    expect_kind = None                   # the engine_kind (INFO) every start must report; None: not checked (StrictDsv41Engine)
     quiet = {"lock": threading.Lock(), "seen": 0, "heard": 0.0, "read": 0.0, "stall": {}}   # (each started engine makes its own)
 
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
@@ -1453,6 +1458,21 @@ class StrataEngine:
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
+        kind = self.info.get("engine_kind")
+        if self.expect_kind is not None and kind != self.expect_kind:    # another engine's model: ended before it gets a request
+            self.max_context = 0
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+                self.proc.stdin.close()
+                self.proc.stdout.close()
+                if log:
+                    self.log.close()
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            why = f"strict_dsv41: the engine reports engine_kind={kind or 'nothing'}, not {self.expect_kind}"
+            debugreport.engine_start_failed(why, "")
+            raise WrongEngine(why)
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
@@ -1873,6 +1893,8 @@ class StrataEngine:
                 try:
                     self.__init__(*self.spawn)
                     break
+                except WrongEngine:
+                    raise
                 except RuntimeError:
                     try:
                         self.proc.wait(timeout=60)
@@ -5125,6 +5147,7 @@ class Service:
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
+        self.strict_model = False                     # opt-in ("strict_dsv41": true): a request must name this model
         self._call_shape, self._call_ways, self._calls_lock = False, {}, threading.Lock()   # calls_of: read from the template once
         self.thinking_hold = False                    # opt-in ("thinking_hold": true): the budget's GEN / BGEN hold=N:ID (HOLD_KEY)
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -8510,6 +8533,14 @@ def make_handler(svc: Service):
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
                     return
+                if svc.strict_model and req.get("model") != svc.model and path in (
+                        "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses"):
+                    # before anything loads the model or reaches the engine
+                    message = f"strict_dsv41: the request must name the model this server runs, {svc.model}"
+                    print(f"[strata] 404 {message}", flush=True)
+                    self._json(404, responses_error_body(message, code="model_not_found") if path == "/v1/responses" else
+                               {"error": {"type": "not_found_error", "code": "model_not_found", "message": message}})
+                    return
                 if path in ("/v1/load", "/v1/unload"):
                     if not self._own_page("the model can be loaded or unloaded"):
                         return
@@ -9872,6 +9903,39 @@ def default_model_name(cfg: dict) -> str:
     return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
 
 
+class StrictDsv41Engine(StrataEngine):
+    """The engine of "strict_dsv41": every start, restart and reload must report DeepSeek-V4.1's engine kind."""
+    expect_kind = "ds4"
+
+
+STRICT_DSV41_DEVICES = 8
+
+
+def strict_dsv41_problems(cfg: dict, env: dict) -> list[str]:
+    """What keeps this config from being the "strict_dsv41" experiment: one DeepSeek-V4.1 engine process on the HIP backend that
+    sees eight devices, with tensor parallelism off by an explicit --tp 1.  `env`: the engine's final environment.  [] when nothing does."""
+    family = FAMILY_MODEL_NAMES["deepseek41"]
+    out = [f'"{key}" must be "{want}", not {cfg.get(key)!r}'
+           for key, want in (("backend", "hip"), ("arch", "deepseek41"), ("model_name", family)) if cfg.get(key) != want]
+    # a second engine or model beside it, or a second name for it
+    out += [f'"{key}" must not be set' for key in ("replicas", "vision", "images", "aliases") if cfg.get(key) is not None]
+    gpus = gpu_list(cfg)
+    if len(gpus) != STRICT_DSV41_DEVICES or len(set(gpus)) != len(gpus) or min(gpus) < 0:
+        out.append(f'"gpu" must name {STRICT_DSV41_DEVICES} different devices, not {gpus}')
+    elif sorted((env.get("HIP_VISIBLE_DEVICES") or "").split(",")) != sorted(map(str, gpus)):
+        out.append(f"the engine would get HIP_VISIBLE_DEVICES={env.get('HIP_VISIBLE_DEVICES')}, not the devices of \"gpu\"")
+    out += [f"{key} must not be set: it can hide or renumber devices"     # (the HIP runtime reads each of them too)
+            for key in ("ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "CUDA_VISIBLE_DEVICES") if env.get(key) is not None]
+    if not isinstance(cfg.get("args"), list):
+        return [*out, '"args" must be a list with --tp 1']
+    args = engine_args(cfg)                             # what the engine is really started with
+    if args.count("--tp") != 1 or args[args.index("--tp") + 1:][:1] != ["1"]:
+        out.append('"args" must hold --tp 1 exactly once (without it the engine starts at 2)')
+    if "--gpus" in args:
+        out.append('"args" must not hold --gpus: "gpu" names the devices')
+    return out
+
+
 def with_current_reader(cfg: dict, package: Path) -> dict:
     """The picture reader (vision "exe", "cpu_exe") is written into the run config as an absolute path inside the engine package's folder,
     and that folder is named after the engine version: after an engine update, or in a container made for another card, the path is gone
@@ -10012,6 +10076,9 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                     help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
                          "[{\"gpus\": [0, 1]}, {\"gpus\": [2, 3]}])")
+    ap.add_argument("--strict-dsv41", action="store_true",
+                    help="DeepSeek-V4.1 experiments (opt-in): start only as one HIP engine process on eight devices with an "
+                         "explicit --tp 1, and refuse requests that do not name the model (also \"strict_dsv41\": true in the config)")
     ap.add_argument("--debug", nargs="?", const="1", choices=["0", "1", "2"], default=None, metavar="LEVEL",
                     help="write a report file for a bug report: versions, settings, this computer, the engine's messages "
                          "and what went wrong - no prompts, answers or keys. --debug=2 also times every step and is "
@@ -10065,6 +10132,11 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                                                           config_bytes, launch_args)
     if "batch_telemetry" in cfg and type(cfg["batch_telemetry"]) is not bool:
         ap.error("batch_telemetry must be true or false")
+    if "strict_dsv41" in cfg and type(cfg["strict_dsv41"]) is not bool:
+        ap.error("strict_dsv41 must be true or false")
+    strict_dsv41 = a.strict_dsv41 or cfg.get("strict_dsv41") is True
+    if strict_dsv41 and a.engine != "strata":
+        ap.error("strict_dsv41 needs --engine strata")
     try:
         ready_path = ready_file.preflight(a.ready_file) if a.ready_file else None
     except ValueError as e:
@@ -10169,6 +10241,10 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         # missing shard or a plugin would break the promise the flag makes.
         env = child_env(cfg, offline=a.offline)
         configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
+        if strict_dsv41:                                # before anything touches a card
+            problems = strict_dsv41_problems(cfg, env)
+            if problems:
+                raise SystemExit("[strata] strict_dsv41: " + "; ".join(problems))
         global IMAGE_URL_PRIVATE
         IMAGE_URL_PRIVATE = image_url.allowed_private(cfg)
         sampling_defaults = sampling_defaults_from_config(cfg)
@@ -10237,8 +10313,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         if groups:
             engine = start_replicas(cfg, groups, exe, effort_end or [], lazy, offline=a.offline)
         else:
-            engine = StrataEngine(exe, engine_args(cfg) + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"),
-                                  env=env, lazy=lazy)
+            engine = (StrictDsv41Engine if strict_dsv41 else StrataEngine)(
+                exe, engine_args(cfg) + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
@@ -10266,6 +10342,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     debugreport.attach(svc)
     svc.launch_attestation = launch_attestation
     svc.offline = a.offline
+    svc.strict_model = strict_dsv41
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
