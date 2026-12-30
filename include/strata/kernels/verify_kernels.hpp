@@ -39,11 +39,21 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
 /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-28] The alpha / beta rows as their file holds them: BF16 (sc null), or Q8_0's codes (int8 [h_v][n_embd]) and fp16 scales, one per 32.
+struct GdnAbW {
+    const uint16_t* w = nullptr;
+    const uint16_t* sc = nullptr;
+    constexpr GdnAbW(const uint16_t* w_ = nullptr, const uint16_t* sc_ = nullptr) : w(w_), sc(sc_) {}
+};
+#else
+using GdnAbW = const uint16_t*;
+#endif
 /// alpha/beta for T columns of x (T, n_embd): gate (T, h_v), beta (T, h_v).  Bitwise `fused_gdn_ab` per column.
 /// gdn_conv_l2_multi and gdn_ab_multi in one launch (143-amdk)
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
-                       float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
-                       const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
+                       float eps, int n_tok, int t_begin, bool commit, const float* x, GdnAbW w_alpha,
+                       GdnAbW w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
                        int h_v, void* stream);
 #if __has_include("strata/core/geometry_selected.hpp")
 /// [claude 12-15] batch windows: gdn_conv_ab_multi over several slots' row groups in ONE launch - row r belongs to group
@@ -58,10 +68,10 @@ struct GdnConvGroups {
 };
 // part 0: both in one launch; [claude 12-24] 1: the a/b rows only (they read this layer's input, not qkv), 2: the convolutions only - the same bytes
 void gdn_conv_ab_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
-                        float eps, bool commit, const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt,
+                        float eps, bool commit, const float* x, GdnAbW w_alpha, GdnAbW w_beta, const float* dt,
                         const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_rows, void* stream, int part = 0);
 #endif
-void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+void gdn_ab_multi(const float* x, GdnAbW w_alpha, GdnAbW w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
@@ -184,7 +194,11 @@ void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, in
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr,
-                   bool partial = false);
+                   bool partial = false
+#if __has_include("strata/core/geometry_selected.hpp")
+                   , uint32_t* usage = nullptr   // [n_expert] the layer's routed entries are counted here
+#endif
+                   );
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
 /// copy_i32_from_mapped unless *skip == value.
@@ -209,6 +223,10 @@ void hc_mean_streams(const float* R, float* out, int64_t n_embd, int hc, void* s
 /// STRATA_ROUTE_STATS only: acc[r] += the number of ids of row r (k per row, n rows <= 8) that no earlier row of the window holds
 /// (duplicates inside a row count once).
 void route_marginal_stats(const int32_t* ids, int n, int k, unsigned long long* acc, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-27] the experts (of 256) the `n` ids name, as 8 words at log[*count * 8], then ++*count (host-mapped memory; a measurement)
+void route_log(const int32_t* ids, int n, uint32_t* log, int* count, int cap, void* stream);
+#endif
 /// dst[:n] = src[(*index) * stride + :n]  (index read from device memory; a negative index copies nothing).
 void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* index, int64_t n, void* stream);
 

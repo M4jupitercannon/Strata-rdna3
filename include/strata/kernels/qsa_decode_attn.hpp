@@ -30,7 +30,22 @@ struct QsaAttnPools {
     const uint8_t* k_q4 = nullptr;      ///< q4_0 block_q4_0 [page][kv_head][page_size][head_dim / 32 * 18]
     const uint8_t* v_q4 = nullptr;
     const int32_t* page_table = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-27] > 0: one entry per (page, K/V head): page_table[head * head_stride + page] counts pages ONE head wide, so a page's heads may lie anywhere
+    /// (docs/MULTISTREAM-SOLO-POOL.md 13).  0: one entry a page, its heads side by side
+    int32_t head_stride = 0;
+#endif
 };
+/// The one-head page that holds `page` of K/V head `kvh` (-1: not resident), and the row of its cell `off`.  Flash-Next: the page of all heads, as in v2.0.1
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_KV_HEAD_PAGE(p, page, kvh, n_kv) \
+    ((p).head_stride > 0 ? (long long) (p).page_table[(long long) (kvh) * (p).head_stride + (page)] \
+                         : (p).page_table[page] < 0 ? -1LL : (long long) (p).page_table[page] * (n_kv) + (kvh))
+#define STRATA_KV_HEAD_ROW(hpage, kvh, n_kv, page_size, off) ((hpage) * (page_size) + (off))
+#else
+#define STRATA_KV_HEAD_PAGE(p, page, kvh, n_kv) ((long long) (p).page_table[page])
+#define STRATA_KV_HEAD_ROW(hpage, kvh, n_kv, page_size, off) (((hpage) * (n_kv) + (kvh)) * (page_size) + (off))
+#endif
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.
 #if __has_include("strata/core/geometry_selected.hpp")

@@ -123,6 +123,9 @@ bool tp_flag_store(uint32_t* flag_h, uint32_t* flag_d, int dev, uint32_t value, 
 #if defined(STRATA_USE_HIP)
     const OnDevice on(dev);
     if (stream != nullptr) return hipMemsetD32Async((hipDeviceptr_t) flag_d, value, 1, (hipStream_t) stream) == hipSuccess;
+#if defined(STRATA_CAPTURE_GATE)
+    const strata::capture_gate::Sync gate;
+#endif
     return hipMemsetD32((hipDeviceptr_t) flag_d, value, 1) == hipSuccess;
 #else
     (void) value; (void) stream;
@@ -278,24 +281,46 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
         auto it = table_.table_.find(name);
         if (it == table_.table_.end()) { err = "tp: " + name + " is not in the table"; return false; }
         WeightRef& r = it->second;
-        if (r.data == nullptr) { err = "tp: " + name + " has no bytes on this card (the arena must hold every layer)"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+        const bool codes_only = r.data == nullptr && r.hc_r8 != nullptr;   // [claude 12-28] the file's own Q8_0 rows alone
+#else
+        constexpr bool codes_only = false;
+#endif
+        if (r.data == nullptr && !codes_only) { err = "tp: " + name + " has no bytes on this card (the arena must hold every layer)"; return false; }
         if (r.elements <= 0 || r.ne1 <= 0 || r.bytes % (uint64_t) r.elements != 0) { err = "tp: " + name + ": odd element size"; return false; }
         const uint64_t eb = r.bytes / (uint64_t) r.elements, row = (uint64_t) r.ne0 * eb;
         uint64_t total = 0;
         for (const Range& rg : rows) total += rg.count;
         if ((int64_t) total != want_ne1) { err = "tp: " + name + ": the slice does not add up"; return false; }
-        void* dst = take(total * row, err);
-        if (dst == nullptr) return false;
+        void* dst = codes_only ? nullptr : take(total * row, err);
+        if (dst == nullptr && !codes_only) return false;
         uint64_t off = 0;
         for (const Range& rg : rows) {
             if (rg.begin + rg.count > (uint64_t) r.ne1) { err = "tp: " + name + ": slice past the end"; return false; }
-            if (cudaMemcpy((uint8_t*) dst + off, (const uint8_t*) r.data + rg.begin * row, rg.count * row,
+            if (!codes_only && cudaMemcpy((uint8_t*) dst + off, (const uint8_t*) r.data + rg.begin * row, rg.count * row,
                            cudaMemcpyDeviceToDevice) != cudaSuccess) {
                 err = "tp: " + name + ": the slice copy failed";
                 return false;
             }
             off += rg.count * row;
         }
+#if __has_include("strata/core/geometry_selected.hpp")
+        if (r.hc_r8 != nullptr) {   // [claude 12-28] the file's Q8_0 rows (alpha / beta): codes, then scales, sliced the same
+            const uint64_t n0 = (uint64_t) r.ne0, sf = (n0 * (uint64_t) r.ne1 + 255) / 256 * 256, st = (total * n0 + 255) / 256 * 256;
+            uint8_t* q = (uint8_t*) take(st + total * n0 / 16, err);
+            if (q == nullptr) return false;
+            uint64_t o = 0;
+            for (const Range& rg : rows) {
+                if (cudaMemcpy(q + o * n0, (const uint8_t*) r.hc_r8 + rg.begin * n0, rg.count * n0, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                    cudaMemcpy(q + st + o * n0 / 16, (const uint8_t*) r.hc_r8 + sf + rg.begin * n0 / 16, rg.count * n0 / 16, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                    err = "tp: " + name + ": the slice copy failed";
+                    return false;
+                }
+                o += rg.count;
+            }
+            r.hc_r8 = q;
+        }
+#endif
         r.data = dst;
         r.ne1 = want_ne1;
         r.elements = (int64_t) (total * (uint64_t) r.ne0);
@@ -961,6 +986,14 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                 static const int nopool_env = [] { const char* v = std::getenv("STRATA_TP_MOVE_NOPOOL"); return v == nullptr ? -1 : (v[0] == '1' ? 1 : 0); }();
                 const bool nopool = nopool_env == 1 || (nopool_env < 0 && !stg.direct);
                 const bool skip_pool = nopool && F.kv_mode == 1 && H.kv_mode == 1 && !check_only;
+#if __has_include("strata/core/geometry_selected.hpp")
+                // [claude 12-27] views of the shared pool (docs/MULTISTREAM-SOLO-POOL.md 15): both sides' tables name the same cells; what a card lacks
+                // (its head of the layers the other card read alone) the owner of the runs brings over (kv_shared_send)
+                const bool view = F.kv_pages != nullptr && H.kv_pages != nullptr;
+                if (!view && (F.kv_pages != nullptr || H.kv_pages != nullptr)) { err = "tp: only one side of the state is a view of the shared K/V pool"; return false; }
+#else
+                constexpr bool view = false;
+#endif
                 if (skip_pool && !host_only && (to_tp || r == 0)) {
                     const int rd = to_tp ? tp_dev[r] : d0;
                     const OnDevice on(rd);
@@ -1004,7 +1037,7 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                     return pool((const uint8_t*) fp + rp0 * NKV * PS * per_head, (const uint8_t*) hp + rp0 * nkv * PS * per_head,
                                 per_head, vp - rp0);
                 };
-                if (!host_only && !skip_pool &&
+                if (!host_only && !skip_pool && !view &&
                     (!rpool(F.k_pool, H.k_pool, HD * 2) || !rpool(F.v_pool, H.v_pool, HD * 2) ||
                      !rpool(F.k_q, H.k_q, HD) || !rpool(F.v_q, H.v_q, HD) || !rpool(F.k_scale, H.k_scale, scale_row) ||
                      !rpool(F.v_scale, H.v_scale, scale_row) || !rpool(F.k_q4, H.k_q4, q4_row) || !rpool(F.v_q4, H.v_q4, q4_row)))
@@ -1056,7 +1089,7 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                 if (host_only) continue;
                 // the indexer: replicated (both cards select identically)
                 const uint64_t ID = (uint64_t) g.idx_key_dim, TS = (uint64_t) (sf.idx_block - 1) * ID;
-                flat_keys_only(F, "tp state copy"); flat_keys_only(H, "tp state copy");
+                if (!view) { flat_keys_only(F, "tp state copy"); flat_keys_only(H, "tp state copy"); }
                 const uint64_t prow = std::min<uint64_t>((uint64_t) F.idx_pooled_rows, (uint64_t) (cells / sf.idx_block) + 2);
                 auto flat = [&](const void* f, const void* h, uint64_t bytes) -> bool {
                     if (f == nullptr || h == nullptr || bytes == 0) return true;
@@ -1065,7 +1098,7 @@ bool tp_state_move(const ModelGeometry& g, const ModelGeometry* tg, SessionState
                 };
                 if (to_tp || r == 0) {   // back: rank 0's copy (both are the same)
                     if (!flat(F.idx_tail, H.idx_tail, TS * 4) || !flat(F.idx_dead, H.idx_dead, ID * 4) ||
-                        !flat(F.idx_pooled, H.idx_pooled, prow * ID * 4) || !flat(F.idx_block_pos, H.idx_block_pos, 4))
+                        (!view && !flat(F.idx_pooled, H.idx_pooled, prow * ID * 4)) || !flat(F.idx_block_pos, H.idx_block_pos, 4))
                         return false;
                 }
             }

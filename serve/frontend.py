@@ -16,6 +16,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 from __future__ import annotations
 
 import hashlib
+import ast
 import json
 import logging
 import os
@@ -741,8 +742,9 @@ FUNC_START = "<function="
 FUNC_END = "</function>"
 # #3441: the opener a model writes when it drifts by a token inside the envelope the template documents:
 # `<=NAME>` (the word `function` dropped), `<function:NAME>`, `<function =NAME>`, or the bare `<NAME>`
-_LOOSE_OPEN = re.compile(r"<\s*(?:function\s*[=:]\s*|=\s*)?([A-Za-z0-9_.\-]+)\s*>")
-_LOOSE_PART = re.compile(r"<\s*(?:function[ \t]*[=:]?\s*|=\s*)?[A-Za-z0-9_.\-]*\s*$")
+# [claude 12-29] ... and without the `<` or the `<function` (`=read>`, `function=read>`)
+_LOOSE_OPEN = re.compile(r"(?:<\s*(?:function\s*[=:]\s*|=\s*)?|(?:function\s*)?[=:]\s*)([A-Za-z0-9_.\-]+)\s*>")
+_LOOSE_PART = re.compile(r"(?:<\s*(?:function[ \t]*[=:]?\s*|=\s*)?[A-Za-z0-9_.\-]*|(?:function[ \t]*)?[=:]\s*[A-Za-z0-9_.\-]*|f[a-z]{0,7}[ \t]*)\s*$")
 
 
 def param_end(text: str, final: bool = False) -> int:
@@ -819,6 +821,22 @@ def tool_choice_of(tool_choice) -> tuple[str, str | None]:
     return "unknown", None
 
 
+def unknown_tool_turn(source: str, wrote: str, declared) -> list[tuple[str, bool]] | None:
+    """[claude 12-29] The model has just written `<tool_call>\\n<function=WROTE>` for a tool that does not exist -> the text that closes the call, answers
+    it as an agent would (no such tool, these exist) and opens the model's next turn, in the template's own form: (text, may hold special tokens) pieces.
+    None: a template this does not know."""
+    if "Reasoning effort is set to" in source and "<function={function-name}>" in source:      # Qwen4 (serve/qwen4_dialect.py)
+        head, tail = "<|im_start|>tool\n", "\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    elif "<tool_response>" in source and "<|im_start|>" in source:
+        head, tail = "<|im_start|>user\n<tool_response>\n", "\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    else:
+        return None
+    names = ", ".join(str(d) for d in declared)
+    return [("\n</function>\n</tool_call><|im_end|>\n" + head, True),
+            (f"Error: there is no tool named {wrote}. Nothing was run. The available tools are: {names}. "
+             "Make the call again with the right tool and its own parameters.", False), (tail, True)]
+
+
 def forced_call(tool_choice, tools: list[dict] | None) -> str | None:
     """`tool_choice` -> the text that opens the call the reply must make, or None (the model decides).
     There is no grammar here: the server writes this opening itself, so the model can only go on with a call.
@@ -872,6 +890,7 @@ def function_end(text: str) -> int:
             return -1
 
 
+_STR_PREFIX = re.compile(r"(?:^|\W)(?:[rbuf]|rb|br|fr|rf)$", re.IGNORECASE)   # r"...", f'...'
 _JSON_FENCE = re.compile(r"```[ \t]*(?:json)?[ \t]*\r?\n\s*", re.I)
 
 
@@ -900,6 +919,77 @@ def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
     return ToolCall(name=obj["name"], arguments=args) if isinstance(args, dict) else None
 
 
+_JSON_NAMES = {str: "string", bool: "boolean", int: "integer", float: "number", dict: "object", list: "array", type(None): "null"}
+
+
+def param_types(schema, root=None, depth: int = 0) -> frozenset:
+    """[claude 12-28] The JSON types a parameter's schema allows (`type` as a name or a list, enum / const, anyOf / oneOf / allOf, a local
+    $ref); empty when it names none."""
+    if not isinstance(schema, dict) or depth > 8:
+        return frozenset()
+    t = schema.get("type")
+    if isinstance(t, str):
+        return frozenset((t,))
+    if isinstance(t, list):
+        return frozenset(x for x in t if isinstance(x, str))
+    if isinstance(schema.get("enum"), list):
+        return frozenset(_JSON_NAMES.get(type(x), "object") for x in schema["enum"])
+    if "const" in schema:
+        return frozenset((_JSON_NAMES.get(type(schema["const"]), "object"),))
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/"):
+        node = root
+        for key in ref[2:].split("/"):
+            node = node.get(key.replace("~1", "/").replace("~0", "~")) if isinstance(node, dict) else None
+        return param_types(node, root, depth + 1)
+    for key in ("anyOf", "oneOf"):
+        if isinstance(schema.get(key), list):
+            kinds = [param_types(x, root, depth + 1) for x in schema[key]]
+            return frozenset().union(*kinds) if all(kinds) else frozenset()    # one that may be anything: nothing is known
+    if isinstance(schema.get("allOf"), list):
+        for x in schema["allOf"]:
+            kinds = param_types(x, root, depth + 1)
+            if kinds:
+                return kinds
+    return frozenset()
+
+
+def tool_param_types(schema) -> dict:
+    """A declared tool -> {parameter: its types}."""
+    params = (schema or {}).get("parameters") or {}
+    props = params.get("properties") if isinstance(params, dict) else None
+    return {k: param_types(v, params) for k, v in props.items()} if isinstance(props, dict) else {}
+
+
+_PY_WORDS = {"True": "true", "False": "false", "None": "null"}
+
+
+def param_value(value: str, types: frozenset = frozenset()):
+    """[claude 12-28] A tool parameter as the model wrote it -> its value.  A string stays the text it is.  Anything else is JSON - or Python's
+    spelling of it (True, None, {'a': 1}), which models write as well and llama.cpp reads: a client that asked for a boolean got
+    the string "True".  What is neither stays text."""
+    if types == {"string"}:
+        return value
+    word = value.strip()
+    if types and types <= {"string", "null"}:            # an optional string: "123" and "true" are text
+        return None if word in ("null", "None") else value
+    try:
+        return json.loads(value)
+    except ValueError:
+        pass
+    if types and "string" not in types:
+        if word in _PY_WORDS:
+            return json.loads(_PY_WORDS[word])
+        if "boolean" in types and word.lower() in ("true", "false"):
+            return word.lower() == "true"
+    if word[:1] in ("{", "["):
+        try:
+            return json.loads(_RawValue().piece(word, final=True)[1])
+        except ValueError:
+            pass
+    return value
+
+
 def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     """`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>` -> ToolCall. Values are JSON-decoded
     when the tool's schema says the parameter is not a string (or, without a schema, when they parse as JSON
@@ -909,7 +999,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         raise ValueError("malformed tool call: it does not begin with <function=NAME>")   # (no text of the reply: it goes to the log)
     name = body[len("<function="):body.index(">")].strip()      # `<function= capture>`: the model's stray space
     rest = body[body.index(">") + 1:]
-    props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+    types = tool_param_types(schema)
     args = {}
     while "<parameter=" in rest:
         rest = rest[rest.index("<parameter=") + len("<parameter="):]
@@ -922,14 +1012,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             value = value[1:]
         if value.endswith("\n"):
             value = value[:-1]
-        declared = (props.get(pname) or {}).get("type")
-        if declared == "string":
-            args[pname] = value
-        else:
-            try:
-                args[pname] = json.loads(value)
-            except ValueError:
-                args[pname] = value
+        args[pname] = param_value(value, types.get(pname, frozenset()))
     return ToolCall(name=name, arguments=args)
 
 
@@ -1022,12 +1105,28 @@ class _RawValue:
                 out.append(c)
                 i += 1
                 continue                            # a string goes out as it closes, never before
+            if c == "'":                            # [claude 12-28] Python's quotes (JSON has none): out as a JSON string, once whole
+                j = i + 1
+                while j < n and text[j] != "'":
+                    j += 2 if text[j] == "\\" else 1
+                if j >= n and not final:
+                    return i, "".join(out)
+                word = text[i:j + 1]
+                try:
+                    word = json.dumps(ast.literal_eval(word.replace("\n", "\\n").replace("\r", "\\r")), ensure_ascii=False)
+                except (ValueError, SyntaxError):
+                    pass
+                out.append(word)
+                i = min(j + 1, n)
+                if not final:
+                    return i, "".join(out)
+                continue
             j = i
             while j < n and text[j] not in self.DELIM:
                 j += 1
             if j == n and not final:
                 return i, "".join(out)              # the scalar may still be arriving
-            out.append(text[i:j])
+            out.append(_PY_WORDS.get(text[i:j], text[i:j]))    # (True / False / None: Python's words for JSON's)
             i = j
             if not final:
                 return i, "".join(out)              # the scalar is whole; the delimiter goes next round
@@ -1043,6 +1142,7 @@ class OutputParser:
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
+        self.stypes = frozenset()    # the types the schema gives the parameter being streamed
         self.schemas = {t.get("name"): t for t in tools or []}
         # #804/#3075: in the answer too, a call counts only for a tool the request declared.  With tools declared a
         # call for another name stays text (the Responses spelling `namespace__tool` of a `namespace.tool` counts as
@@ -1061,6 +1161,10 @@ class OutputParser:
         self.aliases = {alias: next(iter(names)) for alias, names in aliases.items()
                         if len(names) == 1 and alias not in self.schemas}
         self.unread = 0              # #3441: `<tool_call>` blocks that opened like a call and were returned as text
+        # [claude 12-29] ask_again (the server sets it): a call for a tool the request did not declare is not text yet.  The parser stops in front
+        # of it with `misnamed` = the name written; the server tells the model and lets it call again (drop_call()).
+        self.ask_again = False
+        self.misnamed: str | None = None
         self.unread_names: list[str] = []   # the names (first few) of those that named a tool the request did not declare
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
@@ -1110,9 +1214,13 @@ class OutputParser:
         m = _LOOSE_OPEN.match(after)
         if m:
             name = m.group(1)
-            return (name, m.end()) if self._callable(name) else None
-        if ">" in after or "\n" in after or not after.startswith("<"):
+            told = self.ask_again and re.search("[=:]", m.group(0)) is not None     # an unknown name in a drifted call: asked again as well
+            return (name, m.end()) if self._callable(name) or told else None
+        if ">" in after or "\n" in after:
             return None
+        if not after.startswith("<"):
+            return "wait" if after and _LOOSE_PART.match(after) and (after[0] in "=:" or "function".startswith(after.strip())
+                                                                     or after.startswith("function")) else None
         if _LOOSE_PART.match(after):
             bare = after[1:].strip().lstrip("=").strip()
             if after[1:].lstrip().startswith(("=", "function")):
@@ -1225,18 +1333,36 @@ class OutputParser:
         """The text so far leaves the next character inside a code fence or inline code."""
         return bool(self.fence) or (self.ticks + self.line.count("`")) % 2 == 1
 
-    def _quoted_think_end(self, i: int) -> bool | None:
+    def _quoted_think_end(self, i: int, final: bool = False) -> bool | None:
         """#537: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not the end of the
         thinking: written right after a quote or backtick and followed by anything but a line break, as in `</think>`
-        or "</think>...".  The end of the thinking is followed by a line break.  None while the character after the
-        tag has not arrived."""
+        or "</think>...".  A quote that closes one (`..."yes."</think>2`, `` `ls`</think>``), a code fence or a tool
+        call right after the tag is the end of the thinking.  None while the text after the tag does not decide;
+        `final`: no more text comes."""
         before = self.buf[i - 1] if i else self.line[-1:]
         if before not in ('"', "'", "`"):
             return False
         after = self.buf[i + len(THINK_END):]
-        if not after:
+        if not final and (after in ("", "`", "``") or (self.schemas and CALL_START.startswith(after))):
             return None
-        return after[0] not in "\r\n"
+        if self.schemas and after.startswith(CALL_START):
+            kind = self._follower(after[len(CALL_START):].lstrip())
+            if kind == "call":
+                return False
+            if kind == "wait" and not final:
+                return None
+        line = (self.line + self.buf[:i]).rsplit("\n", 1)[-1]
+        text = line.rstrip(before)
+        run, prev = len(line) - len(text), text[-1:]
+        count = (line if before == "`" else re.sub(r"\\.", "", line)).count(before)    # without escaped quotes
+        if after.startswith("```") or (before == "`" and run >= 3):
+            return False
+        glued = bool(prev) and not prev.isspace()
+        if count % 2 == 0:                           # the line's quotes are paired: this one closes
+            closes = glued or (run == 2 and (before != "`" or count > 2))
+        else:                                        # after `=`, a bracket or a string prefix (r"...") it opens
+            closes = glued and prev not in "([{<=:,;" and (before == "`" or not _STR_PREFIX.search(text))
+        return not closes and after[:1] not in ("\r", "\n")
 
     def _release(self, deliver: bool) -> list[Event]:
         """Settle the calls waiting in self.pending: events for real calls, or all of it back as reasoning text."""
@@ -1297,8 +1423,7 @@ class OutputParser:
                 if raw_name != raw_name.strip() and name not in self.schemas:
                     return out
                 self.scall = ToolCall(name=name, arguments={})
-                props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
-                self.sdeclared = {k: (v or {}).get("type") for k, v in props.items()}
+                self.sdeclared = tool_param_types(self.schemas.get(name))
                 out.append(Event("tool_start", call=self.scall))
                 args("{")
                 self.sp += b + 1
@@ -1314,7 +1439,8 @@ class OutputParser:
                     args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                     self.sfirst = False
                     self.sp += b + 1
-                    if self.sdeclared.get(pname) == "string":
+                    self.stypes = self.sdeclared.get(pname, frozenset())
+                    if self.stypes == {"string"}:
                         args('"')
                         self.ss, self.sval_started = "str", False
                     else:
@@ -1351,6 +1477,16 @@ class OutputParser:
                 return out
             elif self.ss == "raw":
                 end = param_end(rest)
+                if self.sraw is None and self.stypes and self.stypes <= {"string", "null"}:
+                    # an optional string: null, or text that leaves the stream like any other string
+                    word = (rest[:end] if end >= 0 else rest).strip()
+                    tag = word[4:].lstrip() if word[:4] in ("null", "None") else "-"      # null, then a closing tag still arriving or unconfirmed
+                    if end < 0 and (any(w.startswith(word) for w in ("null", "None")) or tag.startswith(PARAM_END) or PARAM_END.startswith(tag)):
+                        return out
+                    if end < 0 or word not in ("null", "None"):
+                        args('"')
+                        self.ss, self.sval_started = "str", False
+                        continue
                 if end < 0:
                     if self.sraw is None:
                         head = rest.lstrip()
@@ -1385,11 +1521,7 @@ class OutputParser:
                     value = value[1:]
                 if value.endswith("\n"):
                     value = value[:-1]
-                try:
-                    v = json.loads(value)
-                except ValueError:
-                    v = value
-                args(json.dumps(v, ensure_ascii=False))
+                args(json.dumps(param_value(value, self.stypes), ensure_ascii=False))
                 self.sp += end + len(PARAM_END)
                 self.ss = "between"
             else:
@@ -1644,6 +1776,10 @@ class OutputParser:
                             self.buf = self.buf[j:]
                         return out
                     if gt >= 0 and (nl < 0 or gt < nl) and not self._callable(after[len(FUNC_START):gt].strip()):
+                        wrote = after[len(FUNC_START):gt].strip()
+                        if self.ask_again:
+                            self.misnamed = wrote
+                            return out
                         self.unread += 1                 # logged by the server: otherwise "the model ignored my tool" is the only clue
                         if len(self.unread_names) < 5:
                             self.unread_names.append(after[len(FUNC_START):gt].strip()[:80])
@@ -1710,6 +1846,11 @@ class OutputParser:
                 if batch and out[-1].kind == "tool_call":
                     self.state, self.lead = "call", False
 
+    def drop_call(self) -> None:
+        """The call for a tool that does not exist is not part of the reply."""
+        self.buf = self.buf[:self.buf.index(CALL_START)]
+        self.misnamed = None
+
     def finish(self, reason: str | None = None) -> list[Event]:
         """End of generation: flush whatever is held (an unterminated tool call is returned as content; one that was
         already announced stays unfinished: its JSON is not closed and no "tool_call" follows it, #211).  `reason` is
@@ -1737,8 +1878,9 @@ class OutputParser:
             self.buf = ""
             self._reset_scan()
             return out
-        if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
-            self.buf, self.state = "", "content"
+        if self.state == "reasoning" and self.buf.startswith(THINK_END) and (
+                self.buf == THINK_END or not self._quoted_think_end(0, final=True)):
+            self.buf, self.state = self.buf[len(THINK_END):], "content"    # the output ends on a held `</think>`: its end
         if self.buf:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")

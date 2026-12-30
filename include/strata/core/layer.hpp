@@ -255,6 +255,13 @@ struct QsaState {
     /// [claude 12-22] SHARED POOL: the K/V arrays above are a card's pool that several states use (KvSharedPool); this state's cells are
     /// where `kv_pages` (host, n_pages entries: logical page -> physical page, the device table's copy) says.  null: the state's own cells, in order
     const int32_t* kv_pages = nullptr;
+    /// [claude 12-27] the K and V arrays share memory with the pool (the lane): other streams' cells may lie in them, so a new sequence clears only this
+    /// state's scales (a cell it has not written then reads as 0 whatever its bytes are)
+    bool kv_shared_cells = false;
+    /// [claude 12-27] A VIEW (kv_view_open): > 0: `page_table` / `kv_pages` hold one entry per (page, K/V head), a page there being one head wide
+    /// (QsaAttnPools::head_stride), and `key_table` (device) says where each block's key lies.  0: one entry a page
+    int32_t kv_head_stride = 0;
+    const int32_t* key_table = nullptr;
 #endif
     strata::kernels::KvHostPools host;
     strata::kernels::KvStreamMap map;
@@ -304,6 +311,11 @@ inline void flat_keys_only(const QsaState& st, const char* where) {
 #endif
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+/// The device table that says in which row a block's key lies (null: row = block).
+inline const int32_t* qsa_key_table(const QsaState& st) { return st.kv_pages == nullptr ? nullptr : st.key_table != nullptr ? st.key_table : st.page_table; }
+#endif
+
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
@@ -332,6 +344,13 @@ struct KvSharedPool {
     std::shared_ptr<VmmRange> tail;          ///< [claude 12-24] the pool's last pages a second time, as one stretch of addresses (kv_shared_tail)
     uint64_t tail_bytes = 0;
     std::vector<int64_t> tail_from;          ///< whoever uses the first c + 1 chunks of `tail` must hold every page from tail_from[c] on
+    /// [claude 12-27] pages [pages, reach) lie in chunks another range owns (the expert cache), mapped here once: page p may be used once the first
+    /// `donors(p + 1)` of the chunks given are the pool's (who owns them now is the caller's ledger)
+    int64_t reach = 0;
+    std::vector<int64_t> donor_from;         ///< the first page that needs donor chunk k; rising
+    std::shared_ptr<std::vector<int64_t>> theirs;   ///< chunks mapped here that others own and free
+    int64_t end() const { return pages > reach ? pages : reach; }
+    int64_t donors(int64_t upto) const { int64_t n = 0; for (const int64_t f : donor_from) n += f < upto; return n; }
     int64_t lane_page = 0, lane_pages = 0;   ///< [claude 12-23] physical pages [lane_page, + lane_pages) of the K and V arrays ARE the solo session's first cells
 };
 /// Bytes of one physical cell over `n_layers` layers.
@@ -347,6 +366,9 @@ bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages,
 int64_t kv_shared_pages_in(const KvSharedPool& pool, uint64_t room, int64_t unit);
 /// Memory for the first `pages` pages; what was there stays.  false: out of memory (the pool keeps the pages it had).
 bool kv_shared_extend(KvSharedPool& pool, int64_t pages, bool poison);
+/// [claude 12-27] Addresses past the pool's own pages over chunks the caller owns, in the order they are to be given; once, after the last extend.  As many
+/// pages as the chunks cover (a multiple of `unit`), at most max_pages.  false: nothing mapped.
+bool kv_shared_donors(KvSharedPool& pool, const std::vector<VmmChunk>& chunks, int64_t unit);
 void kv_shared_close(KvSharedPool& pool);
 /// [claude 12-24] Once, after the last extend: the whole chunks that hold only pages from `first_page` on, of every array, mapped a second time one after the
 /// other, the pool's last pages first: plain memory at tail->base(), `tail_bytes` long, for whoever holds the pages under it (a prompt read's buffers).
@@ -356,8 +378,25 @@ bool kv_shared_tail(KvSharedPool& pool, int64_t first_page);
 int64_t kv_shared_tail_page(const KvSharedPool& pool, uint64_t bytes);
 /// The states initialised from now on take their K/V from `pool` (layer by layer) and `table` as their page table's host copy; null: their own again.
 void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink_pages);
+/// [claude 12-27] docs/MULTISTREAM-SOLO-POOL.md 14: an elastic resident state gives its own K/V, keys and shadow back (its RoPE tables stay) and becomes a
+/// view of the pool's `layer`: only tables, no cell of its own.  Before anything is captured over the state.  `dev` / `host`: its table and the table's host
+/// copy, fixed addresses, st.n_pages entries (one-head states), or n_head_kv x st.n_pages (`stride` = st.n_pages: an entry per (page, head)); `keys`: the
+/// device table of its block keys (null: `dev`).  States that map another's chunks go first.  false: not such a state, nothing changed.
+bool kv_view_open(QsaState& st, const KvSharedPool& pool, int64_t layer, const int32_t* host, int32_t* dev, int64_t stride, const int32_t* keys);
 /// The device tables' pages [p0, p1) of one state from its host table (on the state's device).
 bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1);
+/// [claude 12-27] A request's K/V in host RAM while its prompt is read and the cards have no room for both heads twice: every layer, both heads, cells in order
+/// (the layout of a streamed session's host copy, so the reader's own staging path reads and writes it).  Pinned once at the start.
+struct KvHostImage {
+    uint8_t* base = nullptr;
+    int64_t pages = 0;
+    int heads = 0;                                  ///< K/V heads a page: the model's, not a card's half
+    uint64_t off[4] = {}, per[4] = {}, pitch = 0;   ///< k_q, v_q, k_scale, v_scale of a layer; bytes a page and head; bytes a layer
+};
+uint64_t kv_host_image_bytes(const ModelGeometry& g, int64_t n_layers, int64_t pages, KvHostImage* im);
+strata::kernels::KvHostPools kv_host_image_layer(const KvHostImage& im, int64_t layer);
+/// Pages [q0, q1) of one head of layers [lo, hi) between the current card's pool (through the device `table`) and the image; quiet card before, done after.
+bool kv_host_image_move(const KvSharedPool& pool, const int32_t* table, const KvHostImage& im, int head, int64_t q0, int64_t q1, int64_t lo, int64_t hi, bool out);
 /// [claude 12-23] Bytes of one run of `unit` pages over all layers (its image in host RAM).
 uint64_t kv_shared_run_bytes(const KvSharedPool& pool, int64_t unit);
 /// Queues on the current device's default stream: `n` runs (physical numbers, in units of `unit` pages) out of the pool into the host images `at`
@@ -365,6 +404,11 @@ uint64_t kv_shared_run_bytes(const KvSharedPool& pool, int64_t unit);
 bool kv_shared_move(const KvSharedPool& pool, int64_t unit, const int32_t* runs, uint8_t* const* at, int n, uint8_t* stage, bool out);
 /// [claude 12-25] The same, within the pool: `n` runs `from` to the runs `to` (none of them among `from`), by way of `stage`; no host memory.
 bool kv_shared_shift(const KvSharedPool& pool, int64_t unit, const int32_t* from, const int32_t* to, int n, uint8_t* stage);
+/// [claude 12-27] docs/MULTISTREAM-SOLO-POOL.md 14/15: runs `from` of the pool on card `sdev` -> runs `to` of the pool on card `ddev` (which may be the same card),
+/// layers [lo, hi) only; `cells`: K, V and their scales, `keys`: the block keys.  `sstage` / `dstage`: a buffer on each card for n whole runs.  Everything
+/// written to the source runs before the call is copied; the copy is complete on return.
+bool kv_shared_send(const KvSharedPool& src, int sdev, const KvSharedPool& dst, int ddev, int64_t unit, const int32_t* from, const int32_t* to, int n,
+                    int64_t lo, int64_t hi, bool cells, bool keys, uint8_t* sstage, uint8_t* dstage);
 #endif
 bool qsa_kv_elastic();
 #if __has_include("strata/core/geometry_selected.hpp")

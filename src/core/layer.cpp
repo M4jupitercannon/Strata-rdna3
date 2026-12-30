@@ -264,6 +264,10 @@ bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 // ---- resolve.  Every one of these was shape-checked by `check_layer` at load time, so a miss here is a
 //      NAME problem and not a geometry one, and the message says which name.
 const WeightRef* w_qkv = v.get("attn_qkv.weight");    const WeightRef* w_gate = v.get("attn_gate.weight");    const WeightRef* w_out = v.get("ssm_out.weight");    const WeightRef* w_alpha = v.get("ssm_alpha.weight");    const WeightRef* w_beta = v.get("ssm_beta.weight");    const WeightRef* w_conv = v.get("ssm_conv1d.weight");    const WeightRef* w_norm = v.get("ssm_norm.weight");    const WeightRef* w_dt = v.get("ssm_dt.bias");    const WeightRef* w_a = v.get("ssm_a");    const char* missing = !w_qkv ? "attn_qkv.weight" : !w_gate ? "attn_gate.weight"                          : !w_out ? "ssm_out.weight" : !w_alpha ? "ssm_alpha.weight"                          : !w_beta ? "ssm_beta.weight" : !w_conv ? "ssm_conv1d.weight"                          : !w_norm ? "ssm_norm.weight" : !w_dt ? "ssm_dt.bias"                          : !w_a ? "ssm_a" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    WeightRef ab_img[2];   // [claude 12-28]
+    w_alpha = NativeDense::bf16_image(w_alpha, ab_img[0], 3, stream); w_beta = NativeDense::bf16_image(w_beta, ab_img[1], 4, stream);
+#endif
 // The conv kernel and the two norms are F32 source types, and the loader copied them verbatim - so their
 // device bytes ARE f32 and can be handed straight to the kernels that want `const float*`.
 const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm = (const float*) w_norm->data;    const float* dt = (const float*) w_dt->data;    const float* ssm_a = (const float*) w_a->data;    strata::kernels::SForm f_qkv, f_gate, f_out;    if (!sform_of(*w_qkv, f_qkv, v.name("attn_qkv.weight"), err)) return false;    if (!sform_of(*w_gate, f_gate, v.name("attn_gate.weight"), err)) return false;    if (!sform_of(*w_out, f_out, v.name("ssm_out.weight"), err)) return false;    Planes p_qkv, p_gate, p_out;    if (!plane_ptrs(*w_qkv, v.name("attn_qkv.weight"), p_qkv, err)) return false;    if (!plane_ptrs(*w_gate, v.name("attn_gate.weight"), p_gate, err)) return false;    if (!plane_ptrs(*w_out, v.name("ssm_out.weight"), p_out, err)) return false;    using namespace strata::kernels;    cudaStream_t st = (cudaStream_t) stream;
@@ -679,6 +683,7 @@ struct ElasticPool {
     // pool, expert cache) owns and frees that chunk.  Freed here too, every run that reached the destructors released
     // it twice ("double free or corruption (!prev)" in libamdhip64 at exit, VmmRange::release from ~KvCard).
     std::vector<uint8_t> borrowed;
+    bool rope_only = false;                // [claude 12-27] its state is a view of the shared pool (kv_view_open): only the RoPE tables are here
     ElasticPool() = default;
     ElasticPool(const ElasticPool&) = delete;
     ~ElasticPool() {
@@ -689,6 +694,7 @@ struct ElasticPool {
 };
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
 #if STRATA_ELASTIC_IDX
+inline bool arr_gone(const ElasticPool& p, size_t a) { return p.rope_only && (a >= p.fill.size() || p.fill[a] == nullptr); }
 int32_t g_group_next = 0;   // [claude 12-17] the group the next session_init's pools join (qsa_kv_elastic_group_next)
 #endif
 /// [claude 12-17] a batch slot's pool (group >= 1): the calls without a group leave it alone
@@ -726,6 +732,7 @@ int64_t live_chunks(const ElasticPool& p, size_t a) {
 int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
     const uint64_t G = strata::core::vmm_granularity();
 #if STRATA_ELASTIC_IDX
+    if (arr_gone(p, a)) return 0;
     if (p.kv_cap >= 0 && a < p.n_kv) slots = p.kv_cap;   // [claude] C3: a streamed state's K/V arrays keep their slots
     if (a < p.extra.size()) slots += p.extra[a];
 #endif
@@ -745,7 +752,7 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
     int64_t slots = p.n_slots;
     for (size_t a = 0; a < p.off.size(); ++a) {
 #if STRATA_ELASTIC_IDX
-        if (kv_only ? a >= p.n_kv : (p.kv_cap >= 0 && a < p.n_kv)) continue;
+        if (arr_gone(p, a) || (kv_only ? a >= p.n_kv : (p.kv_cap >= 0 && a < p.n_kv))) continue;
 #endif
 #if STRATA_ELASTIC_IDX
         const int64_t c = live_chunks(p, a);
@@ -782,12 +789,20 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
     const uint64_t G = strata::core::vmm_granularity();
     const int64_t slots = pool_slots(p, cells);
 #if STRATA_ELASTIC_IDX
+    // test only: STRATA_TEST_KV_GROW_FAIL=CELLS:K - the K-th growth of a pool past CELLS finds no VRAM after its first array (#48)
+    static const std::pair<int64_t, int64_t> fail = [] { long long c = 0, k = 1; const char* v = std::getenv("STRATA_TEST_KV_GROW_FAIL");
+        if (v != nullptr) std::sscanf(v, "%lld:%lld", &c, &k); return std::pair<int64_t, int64_t>(c, k); }();
+    static int64_t fails = 0;
+    const bool fail_now = fail.first > 0 && cells > fail.first && pool_slots_mapped(p) * p.page_size < cells && ++fails == fail.second;
+#endif
+#if STRATA_ELASTIC_IDX
     if (kv_fixed() && p.live.size() != p.off.size()) p.live.assign(p.off.size(), 0);
 #endif
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
         std::vector<int64_t> fresh;
 #if STRATA_ELASTIC_IDX
+        if (fail_now && a == 1) { std::fprintf(stderr, "strata: test: this growth finds no VRAM (STRATA_TEST_KV_GROW_FAIL)\n"); return false; }
         auto filled = [&] { if (kv_fixed()) p.live[a] = c1 - c0; };   // live only once their content is: a failed fill is done again by the next grow
         auto lap = std::chrono::steady_clock::now();
         if (kv_fixed()) {   // the chunks past the live ones: mapped at load (the plan), only their content is new
@@ -1135,6 +1150,7 @@ std::vector<KvPlanPos> qsa_kv_elastic_unmapped_grp(int dev, int32_t group) {
         const ElasticPool& p = *g_pools[pi];
         if (p.dev != dev || p.alias || p.group != group) continue;
         for (size_t a = 0; a < p.off.size(); ++a) {
+            if (arr_gone(p, a)) continue;
             const int64_t c0 = (int64_t) (p.off[a] / G);
             const int64_t extra = a < p.extra.size() ? p.extra[a] : 0;
             auto chunks_at = [&](int64_t s) { return (int64_t) (((uint64_t) (s + extra) * p.per_slot[a] + G - 1) / G); };
@@ -1323,6 +1339,7 @@ bool kv_shared_open(const ModelGeometry& g, int64_t n_layers, int64_t max_pages,
             at += (per * (uint64_t) max_pages + G - 1) / G * G;
         }
     auto theirs = std::make_shared<std::vector<int64_t>>();   // chunks mapped here that the solo session's pools own and free
+    pool.theirs = theirs;
     pool.range = std::shared_ptr<VmmRange>(new VmmRange, [theirs](VmmRange* r) { for (const int64_t c : *theirs) (void) r->unmap(c); delete r; });
     if (!pool.range->reserve(at)) { pool = KvSharedPool{}; return false; }
     uint8_t* const b = pool.range->base();
@@ -1388,6 +1405,34 @@ bool kv_shared_extend(KvSharedPool& pool, int64_t pages, bool poison) {
     pool.bytes = kv_shared_chunks(pool, pages) * G;
     return true;
 }
+bool kv_shared_donors(KvSharedPool& pool, const std::vector<VmmChunk>& chunks, int64_t unit) {
+    const uint64_t G = vmm_granularity();
+    if (G == 0 || pool.range == nullptr || pool.theirs == nullptr || pool.reach > 0 || unit < 1 || chunks.empty()) return false;
+    std::vector<std::pair<int64_t, int64_t>> need;   // (the first page in it, the chunk)
+    for (const auto& a : pool.arrays) {
+        const int64_t lo = (int64_t) (a.first / G), hi = lo + (int64_t) ((a.second * (uint64_t) pool.max_pages + G - 1) / G);
+        for (int64_t c = lo; c < hi; ++c)
+            if (!pool.range->mapped(c)) need.emplace_back((int64_t) (((uint64_t) (c - lo) * G) / a.second), c);
+    }
+    std::stable_sort(need.begin(), need.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    const size_t n = std::min(need.size(), chunks.size());
+    const int64_t reach = (n < need.size() ? need[n].first : pool.max_pages) / unit * unit;
+    if (reach <= pool.pages) return false;
+    const size_t had = pool.theirs->size();
+    for (size_t k = 0; k < n && need[k].first < reach; ++k) {
+        const VmmChunk h = chunks[k];
+        if (h == 0 || !pool.range->map_range(need[k].second, need[k].second + 1, [h] { return h; })) {
+            (void) cudaGetLastError();
+            while (pool.theirs->size() > had) { (void) pool.range->unmap(pool.theirs->back()); pool.theirs->pop_back(); }
+            pool.donor_from.clear();
+            return false;
+        }
+        pool.theirs->push_back(need[k].second);
+        pool.donor_from.push_back(need[k].first);
+    }
+    pool.reach = reach;
+    return true;
+}
 void kv_shared_close(KvSharedPool& pool) {
     pool.tail.reset();   // the second mapping goes before the one that owns the chunks
     pool = KvSharedPool{};
@@ -1427,6 +1472,35 @@ void kv_shared_bind(const KvSharedPool* pool, const int32_t* table, int64_t sink
     if (table != nullptr && sink_pages < 1) throw std::invalid_argument("kv_shared_bind: a shared K/V pool needs a sink run of a page at least");   // (a page number is taken modulo it)
     g_kvs_pool = pool; g_kvs_table = table; g_kvs_sink = sink_pages; g_kvs_layer = 0;
 }
+bool kv_view_open(QsaState& st, const KvSharedPool& pool, int64_t layer, const int32_t* host, int32_t* dev, int64_t stride, const int32_t* keys) {
+    if (st.kv_elastic < 0 || st.kv_mode != 0 || st.kv_pages != nullptr || !st.kv_int8 || st.kv_hybrid || st.kv_q4 || layer < 0 || (size_t) layer >= pool.layers.size() ||
+        host == nullptr || dev == nullptr || (stride != 0 && stride != st.n_pages) || cudaDeviceSynchronize() != cudaSuccess) return false;
+    const uint64_t G = vmm_granularity();
+    ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
+    p.rope_only = true;
+    for (size_t a = 0; a < p.off.size(); ++a) {
+        if (!arr_gone(p, a)) continue;
+        for (int64_t c = (int64_t) (p.off[a] / G); c < arr_end(p, a); ++c) {
+            const bool theirs = p.alias || ((size_t) c < p.borrowed.size() && p.borrowed[(size_t) c] != 0);
+            if (!p.range.mapped(c)) continue;
+            const VmmChunk h = p.range.unmap(c);
+            if (h != 0 && !theirs) vmm_chunk_free(h);
+        }
+        if (a < p.live.size()) p.live[a] = 0;
+    }
+    const KvSharedPool::Layer& l = pool.layers[(size_t) layer];
+    st.k_q = l.k_q; st.v_q = l.v_q; st.k_scale = l.k_scale; st.v_scale = l.v_scale; st.idx_pooled = l.key;
+#if STRATA_QSA_DPF_LAYOUT
+    st.idx_shadow = nullptr;
+#endif
+    st.kv_elastic = -1;
+    st.kv_pages = host;
+    st.page_table = dev;
+    st.map.page_table = dev;
+    st.kv_head_stride = (int32_t) stride;
+    st.key_table = keys;
+    return true;
+}
 bool kv_shared_upload(const QsaState& st, int64_t p0, int64_t p1) {
     if (st.kv_pages == nullptr || p0 < 0 || p1 > st.n_pages || p0 > p1) return false;
     return p0 == p1 || cudaMemcpy(st.page_table + p0, st.kv_pages + p0, (size_t) (p1 - p0) * 4, cudaMemcpyHostToDevice) == cudaSuccess;
@@ -1441,7 +1515,7 @@ bool kv_shared_move(const KvSharedPool& pool, int64_t unit, const int32_t* runs,
     const uint64_t R = kv_shared_run_bytes(pool, unit), pitch = L > 1 ? pool.arrays[kKvsArrays].first - pool.arrays[0].first : 0, one = L > 0 ? R / L : 0;
     if (L == 0 || pool.range == nullptr) return false;
     for (int i = 0; i < n; ++i) {
-        if (runs[i] < 0 || ((int64_t) runs[i] + 1) * unit > pool.pages) return false;
+        if (runs[i] < 0 || ((int64_t) runs[i] + 1) * unit > pool.end()) return false;
         if (!out && cudaMemcpyAsync(stage + (uint64_t) i * R, at[i], R, cudaMemcpyHostToDevice, nullptr) != cudaSuccess) return false;
     }
     for (int i = 0; i < n; ++i) {
@@ -1462,7 +1536,7 @@ bool kv_shared_shift(const KvSharedPool& pool, int64_t unit, const int32_t* from
     const uint64_t R = kv_shared_run_bytes(pool, unit), pitch = L > 1 ? pool.arrays[kKvsArrays].first - pool.arrays[0].first : 0, one = L > 0 ? R / L : 0;
     if (L == 0 || pool.range == nullptr || stage == nullptr) return false;
     for (int i = 0; i < n; ++i)
-        for (const int32_t r : {from[i], to[i]}) if (r < 0 || ((int64_t) r + 1) * unit > pool.pages) return false;
+        for (const int32_t r : {from[i], to[i]}) if (r < 0 || ((int64_t) r + 1) * unit > pool.end()) return false;
     for (const bool out : {true, false})
         for (int i = 0; i < n; ++i) {
             uint64_t in = 0;
@@ -1474,6 +1548,80 @@ bool kv_shared_shift(const KvSharedPool& pool, int64_t unit, const int32_t* from
             }
         }
     return true;
+}
+uint64_t kv_host_image_bytes(const ModelGeometry& g, int64_t n_layers, int64_t pages, KvHostImage* im) {
+    const QsaShapes s = qsa_shapes(g);
+    const uint64_t cells = (uint64_t) s.page_size, codes = cells * (uint64_t) s.head_dim, scales = cells * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+    const uint64_t per[4] = {codes, codes, scales, scales};
+    uint64_t at = 0;
+    for (int a = 0; a < 4; ++a) {
+        if (im) { im->off[a] = at; im->per[a] = per[a]; }
+        at += (per[a] * (uint64_t) s.n_head_kv * (uint64_t) pages + 4095) / 4096 * 4096;
+    }
+    if (im) { im->pages = pages; im->pitch = at; im->heads = (int) s.n_head_kv; }
+    return at * (uint64_t) n_layers;
+}
+strata::kernels::KvHostPools kv_host_image_layer(const KvHostImage& im, int64_t layer) {
+    uint8_t* const b = im.base + (uint64_t) layer * im.pitch;
+    strata::kernels::KvHostPools h;
+    h.k_q = (int8_t*) (b + im.off[0]); h.v_q = (int8_t*) (b + im.off[1]);
+    h.k_scale = (uint16_t*) (b + im.off[2]); h.v_scale = (uint16_t*) (b + im.off[3]);
+    return h;
+}
+bool kv_host_image_move(const KvSharedPool& pool, const int32_t* table, const KvHostImage& im, int head, int64_t q0, int64_t q1, int64_t lo, int64_t hi, bool out) {
+    if (q1 <= q0 || hi <= lo) return true;
+    if (im.base == nullptr || q0 < 0 || q1 > im.pages || head >= im.heads || lo < 0 || hi > (int64_t) pool.layers.size()) return false;
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    const uint64_t pitch = pool.layers.size() > 1 ? pool.arrays[kKvsArrays].first - pool.arrays[0].first : 0;
+    for (size_t a = 0; a < 4; ++a) {
+        const uint64_t w = pool.arrays[a].second;   // a pool page (one head on the pair)
+        if (w != im.per[a] || w % 16 != 0) return false;
+        strata::kernels::kv_image_move(pool.range->base() + pool.arrays[(size_t) (kKvsArrays * lo) + a].first, pitch, im.base + (uint64_t) lo * im.pitch + im.off[a], im.pitch,
+                                       table, q0, q1 - q0, w, head, im.heads, (int) (hi - lo), out);
+    }
+    return cudaDeviceSynchronize() == cudaSuccess && cudaPeekAtLastError() == cudaSuccess;
+}
+bool kv_shared_send(const KvSharedPool& src, int sdev, const KvSharedPool& dst, int ddev, int64_t unit, const int32_t* from, const int32_t* to, int n,
+                    int64_t lo, int64_t hi, bool cells, bool keys, uint8_t* sstage, uint8_t* dstage) {
+    const int64_t L = (int64_t) src.layers.size();
+    if (n <= 0 || lo >= hi || (!cells && !keys)) return true;
+    if (lo < 0 || hi > L || dst.layers.size() != src.layers.size() || src.range == nullptr || dst.range == nullptr || sstage == nullptr || dstage == nullptr) return false;
+    for (int i = 0; i < n; ++i)
+        if (from[i] < 0 || to[i] < 0 || ((int64_t) from[i] + 1) * unit > src.end() || ((int64_t) to[i] + 1) * unit > dst.end()) return false;
+    const size_t a0 = cells ? 0 : 4, a1 = keys ? 5 : 4;
+    uint64_t one = 0;   // a layer's share of one run
+    for (size_t a = a0; a < a1; ++a) {
+        const uint64_t w = src.arrays[a].second * (uint64_t) unit;
+        if (w % 16 != 0 || dst.arrays[a].second != src.arrays[a].second) return false;
+        one += w;
+    }
+    const uint64_t R = one * (uint64_t) (hi - lo);
+    auto pack = [&](const KvSharedPool& pool, const int32_t* runs, uint8_t* stage, bool out) {
+        const uint64_t pitch = L > 1 ? pool.arrays[kKvsArrays].first - pool.arrays[0].first : 0;
+        for (int i = 0; i < n; ++i) {
+            uint64_t in = 0;
+            for (size_t a = a0; a < a1; ++a) {
+                const uint64_t w = pool.arrays[a].second * (uint64_t) unit;
+                strata::kernels::kv_run_pack(pool.range->base() + pool.arrays[(size_t) (kKvsArrays * lo) + a].first + (uint64_t) runs[i] * w, pitch,
+                                             stage + (uint64_t) i * R + in, one, w, (int) (hi - lo), out);
+                in += w;
+            }
+        }
+    };
+    {
+        const OnDevice on(sdev);
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;   // (the reader's own stream wrote them)
+        pack(src, from, sstage, true);
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    }
+    const OnDevice on(ddev);
+    uint8_t* at = sstage;
+    if (sdev != ddev) {
+        if (cudaMemcpyAsync(dstage, sstage, R * (uint64_t) n, cudaMemcpyDefault, nullptr) != cudaSuccess) return false;
+        at = dstage;
+    }
+    pack(dst, to, at, false);
+    return cudaDeviceSynchronize() == cudaSuccess && cudaPeekAtLastError() == cudaSuccess;
 }
 #endif
 
@@ -1846,7 +1994,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
 #if __has_include("strata/core/geometry_selected.hpp")
     if (st.kv_pages != nullptr) {}   // the pool holds other streams' cells
-    else
+    else if (st.kv_shared_cells && st.kv_int8 && !st.kv_hybrid && !st.kv_q4) {
+        cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+        cudaMemsetAsync(st.v_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+    } else
 #endif
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
@@ -1890,6 +2041,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     strata::kernels::QsaAttnPools pools;
     pools.page_table = st.page_table;
+#if __has_include("strata/core/geometry_selected.hpp")
+    pools.head_stride = st.kv_head_stride;
+#endif
     if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
@@ -2429,6 +2583,10 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
         err = "lm_head: the output_hc_* weights have the wrong engine forms";
         return false;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    WeightRef img[2];   // [claude 12-28]
+    wd = NativeDense::bf16_image(wd, img[0], 0, stream); wu = NativeDense::bf16_image(wu, img[1], 1, stream);
+#endif
     const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     strata::kernels::gr_read(bb.R, (const float*) wn->data, (const uint16_t*) wd->data,
                             (const uint16_t*) wu->data, nullptr, RMS_EPS, gs, bb.gr,
@@ -2559,6 +2717,7 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
 // ---- the two halves' GR tensors.  Both halves have the same four names with a different prefix, and the
 // prefix is the ONLY thing that distinguishes them - so it is built rather than written twice.
 const char* pre[2] = {"hc_attn_", "hc_ffn_"};    const WeightRef* w_norm[2];    const WeightRef* w_down[2];    const WeightRef* w_up[2];    const WeightRef* w_inject[2];    for (int h = 0; h < 2; ++h) {        const std::string a = std::string(pre[h]) + "norm.weight";        const std::string d = std::string(pre[h]) + "down.weight";        const std::string u = std::string(pre[h]) + "up.weight";        const std::string i = std::string(pre[h]) + "inject.weight";        w_norm[h] = v.get(a.c_str());        w_down[h] = v.get(d.c_str());        w_up[h] = v.get(u.c_str());        w_inject[h] = v.get(i.c_str());        if (!w_norm[h] || !w_down[h] || !w_up[h] || !w_inject[h]) {            err = v.name((std::string(pre[h]) + "{norm,down,up,inject}.weight").c_str()) + " is missing";            return false;        }
+#if !__has_include("strata/core/geometry_selected.hpp")   // (there: image_half below, one half at a time)
         if (w_down[h]->data == nullptr && w_down[h]->hc_r8 != nullptr) {   // STRATA_GR_RDNA_Q8: dequantized BF16 images
             static thread_local WeightRef dl[2];
             dl[h] = *w_down[h]; dl[h].data = strata::kernels::rdna_r8_to_bf16((const int8_t*) w_down[h]->hc_r8, w_down[h]->ne1, w_down[h]->ne0, 0, stream);
@@ -2566,12 +2725,23 @@ const char* pre[2] = {"hc_attn_", "hc_ffn_"};    const WeightRef* w_norm[2];    
         }
         if (w_up[h]->data == nullptr && w_up[h]->hc_r8 != nullptr) {
             static thread_local WeightRef ul[2];
-            ul[h] = *w_up[h]; ul[h].data = strata::kernels::rdna_r8_to_bf16((const int8_t*) w_up[h]->hc_r8, w_up[h]->ne1, w_up[h]->ne0, 1, stream);
+            ul[h] = *w_up[h];
+            ul[h].data = strata::kernels::rdna_r8_to_bf16((const int8_t*) w_up[h]->hc_r8, w_up[h]->ne1, w_up[h]->ne0, 1, stream);
             w_up[h] = &ul[h];
         }
+#endif
 // The GR weights are BF16 and the arena holds them re-rounded to 2 B/elem.  `gr_read` wants exactly
 // that; handing it f32 bytes would walk 2x the tensor inside the arena without faulting.
 if (w_down[h]->kind != WeightKind::Bf16InF32 || w_up[h]->kind != WeightKind::Bf16InF32 ||            w_inject[h]->kind != WeightKind::Bf16InF32 || w_norm[h]->kind != WeightKind::F32) {            err = v.name(pre[h]) + "has the wrong engine forms (norm must be F32, the other three bf16)";            return false;        }    }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-28] the file's own codes are on the card: BF16 images, made where a half reads them.  Both halves share one buffer per role;
+    // made in the loop above, the second half's matrices lay over the first's when one call ran both
+    WeightRef img[3];
+    auto image_half = [&](int h) {
+        w_down[h] = NativeDense::bf16_image(w_down[h], img[0], 0, stream); w_up[h] = NativeDense::bf16_image(w_up[h], img[1], 1, stream);
+        w_inject[h] = NativeDense::bf16_image(w_inject[h], img[2], 2, stream);
+    };
+#endif
 // ---- half 1: the mixer
 float* R = bb.R;
     // R0.11: WHICH STAGES TO RUN.  `stage_prefix == 0` means "as `half` says", so every caller that predates
@@ -2584,6 +2754,9 @@ float* R = bb.R;
     // and 0 is what every caller before this used.
     if (run0) {
 st_begin(layer, 0, stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+    image_half(0);
+#endif
     if (fused) {
         strata::kernels::FusedGrArgs fa;
         fa.R = R; fa.R_out = R; fa.apply = pending_ffn; fa.bo_prev = bb.block_out; fa.inj_prev = bb.inject2;
@@ -2607,6 +2780,9 @@ st_begin(layer, 0, stream);
     // the same contract `block_layer_post` has, and the reason the two are only meaningful in order.
     if (run3) {
 st_begin(layer, 3, stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+    image_half(1);
+#endif
     if (fused) {
         strata::kernels::FusedGrArgs fa;
         fa.R = R; fa.R_out = R; fa.apply = true; fa.bo_prev = bb.block_out; fa.inj_prev = bb.inject;

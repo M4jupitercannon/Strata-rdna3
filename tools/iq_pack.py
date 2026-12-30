@@ -199,6 +199,8 @@ def check_split(files) -> None:
 
 
 ROLES = ("gate", "up", "down")
+# the ggml types a layer may mix (the engine's any-type expert kernels): Q4_0 Q4_1 Q5_0 Q5_1 Q8_0, Q2_K..Q6_K, IQ1..IQ4
+MIXED_TYPES = frozenset((2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29))
 N_EXPERT = 512
 ALIGN = 64
 NVFP4_TAIL = 16          # {s_gate, s_up, s_down, 0} after an NVFP4 expert blob
@@ -440,7 +442,7 @@ def expert_layout(model: Model, src: pathlib.Path):
     n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
-    layout, lines, offset, n_split = [], [], 0, 0
+    layout, lines, offset, n_split, n_mixed = [], [], 0, 0, 0
     for l in range(n_layers):
         names = ["blk.%d.ffn_%s_exps.weight" % (l, r) for r in ROLES]
         if any(n not in T for n in names):
@@ -449,8 +451,12 @@ def expert_layout(model: Model, src: pathlib.Path):
         if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != n_expert for t in ts):
             return "layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, n_expert)
         per = [t.expected_bytes() // n_expert for t in ts]
-        if per[0] != per[1] or ts[0].type_name != ts[1].type_name:
-            return "layer %d: gate and up differ in type" % l
+        mixed = ts[0].type_id != ts[1].type_id   # other publishers' files: gate and up of two types (native_experts.txt v6)
+        if mixed and any(t.type_id not in MIXED_TYPES for t in ts):
+            return "layer %d: gate and up differ in type (%s, %s), which this layer's formats do not allow" % (
+                l, ts[0].type_name, ts[1].type_name)
+        gu = "%d,%d" % (ts[0].type_id, ts[1].type_id) if mixed else "%d" % ts[0].type_id
+        n_mixed += mixed
         blob = per[0] + per[1] + per[2]
         nvfp4 = ts[0].type_name == "NVFP4" or ts[2].type_name == "NVFP4"
         if nvfp4:
@@ -471,7 +477,7 @@ def expert_layout(model: Model, src: pathlib.Path):
             lines.append("%d %d %d %d %d" % (l, ts[0].type_id, ts[2].type_id, offset, blob))
             offset += blob * n_expert
             continue
-        line = "%d %d %d %d %d %d %d %d" % (l, ts[0].type_id, ts[2].type_id, offset, blob,
+        line = "%d %s %d %d %d %d %d %d" % (l, gu, ts[2].type_id, offset, blob,
                                             *[w[0].data_start + w[1].offset for w in ws])
         lines.append(line + ("" if not column else " " + column))
         offset += blob * n_expert
@@ -485,6 +491,9 @@ def expert_layout(model: Model, src: pathlib.Path):
         head = ("# strata native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard] "
                 "(n_expert %d, total %d; absolute offsets in %s, or in the named shard beside it)\n"
                 % (n_expert, offset, src.name))
+    if n_mixed:   # an engine that reads up to v5 would take the up rows for the gate's type: it must refuse this table
+        head = "# strata native experts v6:" + head.split(":", 1)[1]
+        print("%d layer(s) have gate and up of different types: native_experts.txt v6" % n_mixed)
     return layout, head + "".join(line + "\n" for line in lines), n_expert, offset
 
 
