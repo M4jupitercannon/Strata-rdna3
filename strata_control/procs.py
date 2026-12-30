@@ -75,7 +75,8 @@ def start_token(pid: int) -> str | None:
                              timeout=5).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None
-    return None if not out or out.endswith("Z") else "s:" + out
+    started, _, state = out.rpartition(" ")            # the state changes while the process lives: only a zombie matters
+    return None if not started or state.startswith("Z") else "s:" + started.strip()
 
 
 def started_epoch(pid: int) -> float | None:
