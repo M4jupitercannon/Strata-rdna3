@@ -143,6 +143,12 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_memory_test src/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
   target_include_directories(conversation_memory_test PRIVATE include)
   add_test(NAME conversation_memory_test COMMAND conversation_memory_test)
+  find_package(Threads REQUIRED)
+  add_executable(conversation_spill_test src/core/conversation_spill_test.cpp src/core/conversation_spill.cpp)
+  target_include_directories(conversation_spill_test PRIVATE include)
+  target_compile_definitions(conversation_spill_test PRIVATE STRATA_SPILL_TEST)
+  target_link_libraries(conversation_spill_test PRIVATE Threads::Threads)
+  add_test(NAME conversation_spill_test COMMAND conversation_spill_test)
   # crashfix-20261117: the HIP bounce path of the conversation copies against a host-only fake runtime
   add_executable(conversation_copy_bounce_test src/core/conversation_copy_bounce_test.cpp)
   target_include_directories(conversation_copy_bounce_test PRIVATE src/core/test_stubs/bounce include)
@@ -317,6 +323,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(address_book_test tests/core/address_book_test.cpp)
   target_include_directories(address_book_test PRIVATE include)
   add_test(NAME address_book_test COMMAND address_book_test)
+  # seats whose K/V stays in host RAM: key table and image stretches
+  add_executable(kv_ram_seat_test tests/core/kv_ram_seat_test.cpp)
+  target_include_directories(kv_ram_seat_test PRIVATE include)
+  add_test(NAME kv_ram_seat_test COMMAND kv_ram_seat_test)
   # the model families (qwen4exp, qwen35moe): the guards, the geometry from metadata, the layout tables (synthetic)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE strata_artifact)
@@ -407,6 +417,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata_core PUBLIC strata_plan strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_ENABLE_HIP AND _strata_geo_header AND NOT WIN32)   # [claude 12-24] include/strata/core/launch_list.hpp (not in the flash_next build)
     target_sources(strata_core PRIVATE src/core/launch_list.cpp src/core/mtp_batch.cpp src/kernels/cuda/mtp_batch.cu)   # [claude 12-24] mtp_batch: the batched MTP drafter
+    target_link_libraries(strata_core INTERFACE strata_engine)   # launch_list.cpp calls vmm.cpp: programs that link the kernels alone need it too
     foreach(_f hipLaunchKernel hipStreamIsCapturing hipMemcpyAsync hipMemcpyPeerAsync hipMemcpy2DAsync hipMemsetAsync hipMemsetD32Async hipEventRecord
                hipStreamWaitEvent hipLaunchHostFunc hipStreamWaitValue64 hipGraphLaunch hipGraphExecDestroy)
       target_link_options(strata_core INTERFACE "LINKER:--wrap=${_f}")
@@ -670,7 +681,7 @@ endif()
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/tp.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
-    src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
+    src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/conversation_spill.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
@@ -1148,6 +1159,34 @@ endif()
     target_link_libraries(hip_prefill_gr_write_bench PRIVATE strata_prefill strata_hip_runtime)
     add_executable(hip_prefill_hc_bench tests/hip/prefill_hc_bench.cpp)   # [claude] the prompt HC kernels one by one
     target_link_libraries(hip_prefill_hc_bench PRIVATE strata_prefill strata_hip_runtime)
+    add_executable(hip_prefill_kv_head_pages tests/hip/prefill_kv_head_pages.cpp)   # one K/V table entry per (page, head)
+    target_link_libraries(hip_prefill_kv_head_pages PRIVATE strata_prefill strata_hip_runtime)
+    add_test(NAME hip_prefill_kv_head_pages COMMAND hip_prefill_kv_head_pages)
+    add_executable(hip_prefill_paged_keys tests/hip/prefill_paged_keys.cpp)   # the prompt path's indexer keys through the pool's table
+    target_link_libraries(hip_prefill_paged_keys PRIVATE strata_prefill strata_hip_runtime)
+    add_test(NAME hip_prefill_paged_keys COMMAND hip_prefill_paged_keys)
+    set_tests_properties(hip_prefill_paged_keys PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(hip_kv_shared_send tests/hip/kv_shared_send.cpp)   # runs of the shared K/V pool between the cards
+    target_link_libraries(hip_kv_shared_send PRIVATE strata_core strata_hip_runtime)
+    add_test(NAME hip_kv_shared_send COMMAND hip_kv_shared_send)
+    set_tests_properties(hip_kv_shared_send PROPERTIES SKIP_RETURN_CODE 77)
+    list(APPEND _strata_hip_tests hip_kv_shared_send)
+    add_executable(hip_kv_stream_runs tests/hip/kv_stream_runs.cpp)   # a streamed seat over runs of the shared K/V pool
+    target_link_libraries(hip_kv_stream_runs PRIVATE strata_core strata_hip_runtime)
+    add_test(NAME hip_kv_stream_runs COMMAND hip_kv_stream_runs)
+    set_tests_properties(hip_kv_stream_runs PROPERTIES SKIP_RETURN_CODE 77)
+    list(APPEND _strata_hip_tests hip_kv_stream_runs)
+    add_executable(hip_kv_key_runs tests/hip/kv_key_runs.cpp)   # its block keys inside such runs
+    target_link_libraries(hip_kv_key_runs PRIVATE strata_core strata_hip_runtime)
+    add_test(NAME hip_kv_key_runs COMMAND hip_kv_key_runs)
+    set_tests_properties(hip_kv_key_runs PROPERTIES SKIP_RETURN_CODE 77)
+    list(APPEND _strata_hip_tests hip_kv_key_runs)
+    add_executable(hip_kv_append_host_bench EXCLUDE_FROM_ALL tests/hip/kv_append_host_bench.cpp)   # by hand: a second copy of each new cell in host RAM
+    target_link_libraries(hip_kv_append_host_bench PRIVATE strata_core strata_hip_runtime)
+    add_executable(hip_kv_miss_bench EXCLUDE_FROM_ALL tests/hip/kv_miss_bench.cpp)   # by hand: blocks read from host RAM, by their number
+    target_link_libraries(hip_kv_miss_bench PRIVATE strata_core strata_hip_runtime)
+    list(APPEND _strata_hip_tests hip_prefill_paged_keys)
+    list(APPEND _strata_hip_tests hip_prefill_kv_head_pages)
     # S6: the AMD fast router against the portable kernel, bitwise
     add_executable(hip_router_fast tests/hip/router_fast.cpp)
     target_link_libraries(hip_router_fast PRIVATE strata_kernels strata_hip_runtime)

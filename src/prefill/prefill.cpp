@@ -153,6 +153,11 @@ bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* con
 }  // namespace strata::metal_engine
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_PF_HEAD_STRIDE(st) , (st).kv_head_stride   // kv_append: a view of the shared K/V pool
+#else
+#define STRATA_PF_HEAD_STRIDE(st)
+#endif
 namespace strata::prefill {
 #if __has_include("strata/core/geometry_selected.hpp")
 static int64_t g_sel_reach = 0;   // [claude] q4ctx C6: Prefill::set_sel_reach
@@ -402,7 +407,7 @@ inline bool fused_ring() {
     // its covered layers still take the fused kernels.
     static const bool all = [&lay] {
         for (const auto& f : lay.fmt)
-            if (!fused::native_supported(f.gu_type, f.d_type)) return false;
+            if (!fused::native_covers(f)) return false;
         return !lay.fmt.empty();
     }();
     return all;
@@ -1983,9 +1988,10 @@ const MmqPlan& mmq_plan() {
         for (int64_t l = 0; on && l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
             // #420: a tile on every GPU for these shapes (gate+up: 1280 rows, down: N rows), else the FP16 path
-            if (!mmq::fits(gt, kFF2) || !mmq::fits(dt, N)) {
+            const bool mixed = lay.native && lay.fmt[(size_t) l].mixed_gu();   // [claude 12-28] MMQ's product takes gate and up as one matrix
+            if (mixed || !mmq::fits(gt, kFF2) || !mmq::fits(dt, N)) {
                 // pf_wmma: a format dq_dispatch takes (IQ1_M, an IQ4_NL down) rides the MMQ grouping, computed by the WMMA tiles only
-                if (pf_wmma() && lay.native && (dt == 42 || dt == 20) && strata::kernels::iq_row_bytes(gt, N) > 0) {
+                if (!mixed && pf_wmma() && lay.native && (dt == 42 || dt == 20) && strata::kernels::iq_row_bytes(gt, N) > 0) {
                     p.layer[(size_t) l] = 1;
                     p.wmma_only[(size_t) l] = 1;
                     p.any = true;
@@ -1995,7 +2001,7 @@ const MmqPlan& mmq_plan() {
                 }
                 p.fallback = true;
                 // the fused path's buffers (Xq, H) exist for it; a chunk it does not take (a small one) keeps the FP16 path
-                if (on && lay.native && fused::native_supported(gt, dt)) { p.fo[(size_t) l] = 1; p.any = true; }
+                if (on && lay.native && fused::native_covers(lay.fmt[(size_t) l])) { p.fo[(size_t) l] = 1; p.any = true; }
                 continue;
             }
             p.layer[(size_t) l] = 1;
@@ -2917,7 +2923,7 @@ bool fused_help_pack() {
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || !mmq_plan().any) return false;
     for (const auto& f : lay.fmt)
-        if (fused::native_supported(f.gu_type, f.d_type)) return true;
+        if (fused::native_covers(f)) return true;
     return false;
 }
 
@@ -3035,7 +3041,7 @@ bool Prefill::bind_fused_helper(int64_t T) {
     for (int64_t l = stage_lb_; l < stage_le_; ++l) {   // the layers the loop runs fused (fused_nat there)
         const MmqPlan& mp = mmq_plan();
         fl[(size_t) l] = mp.any && (mp.layer[(size_t) l] || mp.fo[(size_t) l]) &&
-                         fused::native_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type);
+                         fused::native_covers(lay.fmt[(size_t) l]);
         any |= fl[(size_t) l] != 0;
     }
     if (!any) return no("no layer of this stage runs the fused kernels");
@@ -3173,7 +3179,7 @@ bool Prefill::bind_stage_helper(int64_t T) {
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     for (int64_t l = stage_lb_; l < stage_le_; ++l) {
         if (!(mmq_plan().any && mmq_plan().layer[(size_t) l])) return false;   // the peer computes on MMQ only
-        if (lay.native && fused::native_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type)) return false;
+        if (lay.native && fused::native_covers(lay.fmt[(size_t) l])) return false;
     }
     Impl& h = *helper_->impl_;
     if (h.loan) return false;   // [claude] loan-20261128 (F3): a compact TP loan helps no stage
@@ -4651,7 +4657,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                 const MmqPlan& mp = mmq_plan();
                 for (int64_t l = LB; l < LE; ++l) {
                     const auto& f = lay0.fmt[(size_t) l];
-                    if (!(mp.any && (mp.layer[(size_t) l] || mp.fo[(size_t) l]) && fused::native_supported(f.gu_type, f.d_type)))
+                    if (!(mp.any && (mp.layer[(size_t) l] || mp.fo[(size_t) l]) && fused::native_covers(f)))
                         continue;
                     ds_layer[(size_t) l] = 1;
                     int64_t cnt = 0, n_me = 0, n_peer = 0;   // what each path streams of this layer
@@ -5158,7 +5164,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                 cudaStreamWaitEvent(hs, m.copied[mine.back() % (size_t) m.ring], 0);
             }
             const auto& f = lay0.fmt[(size_t) l];
-            const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+            const fused::NativeGeom ng = fused::native_geom(f);
             const int ne1 = (int) m.g->n_expert + 1;
             const size_t rb = fused::f16_on() ? (size_t) N * 2 : fused::act_bytes(1, N);   // one token's activations
             for (int64_t t0 = 0; t0 < r.T; t0 += m.ds_th) {
@@ -5342,13 +5348,21 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                 const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+                core::WeightRef wd_l, wu_l, wi_l;   // [claude 12-28] the file's own codes are on the card: BF16 images for this half's matrix products
+                wd = core::NativeDense::bf16_image(wd, wd_l, 0, m.cs); wu = core::NativeDense::bf16_image(wu, wu_l, 1, m.cs);
+                wi = core::NativeDense::bf16_image(wi, wi_l, 2, m.cs);
+#else
                 core::WeightRef wd_l, wu_l;   // STRATA_GR_RDNA_Q8: BF16 images dequantized from the int8 copies
                 if (wd->data == nullptr && wd->hc_r8 != nullptr) {
                     wd_l = *wd; wd_l.data = strata::kernels::rdna_r8_to_bf16((const int8_t*) wd->hc_r8, wd->ne1, wd->ne0, 0, m.cs); wd = &wd_l;
                 }
                 if (wu->data == nullptr && wu->hc_r8 != nullptr) {
-                    wu_l = *wu; wu_l.data = strata::kernels::rdna_r8_to_bf16((const int8_t*) wu->hc_r8, wu->ne1, wu->ne0, 1, m.cs); wu = &wu_l;
+                    wu_l = *wu;
+                    wu_l.data = strata::kernels::rdna_r8_to_bf16((const int8_t*) wu->hc_r8, wu->ne1, wu->ne0, 1, m.cs);
+                    wu = &wu_l;
                 }
+#endif
                 // STRATA_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
                 core::WeightRef wd_q8, wu_q8;
                 if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
@@ -5458,6 +5472,10 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                                           *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                                           *wsa = need(v, "ssm_a", err);
                     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
+#if __has_include("strata/core/geometry_selected.hpp")
+                    core::WeightRef wa_l, wb_l;
+                    wa = core::NativeDense::bf16_image(wa, wa_l, 3, m.cs); wb = core::NativeDense::bf16_image(wb, wb_l, 4, m.cs);
+#endif
                     pt.mark(kPfGdn, cs);
                     core::SessionState& gs = ((dp || tp) && dp_foreign_ != nullptr && !owns_gdn(ss, gdn_index)) ? *dp_foreign_ : ss;
                     float* state = STRATA_GDN_FLAT(gs) + (size_t) (gdn_index - gs.gdn_ord0) * gdn_floats;
@@ -5743,7 +5761,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         else
                             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                                      host_w, staged ? &m.stage : nullptr);
+                                      host_w, staged ? &m.stage : nullptr STRATA_PF_HEAD_STRIDE(st));
                         if (host_by_dma)
                             strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
                                                                 core::qsa_kv_format(st), p0 / s.page_size,
@@ -5753,8 +5771,10 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
 
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
-                    strata::core::flat_keys_only(st, "prefill");
-                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+#if __has_include("strata/core/geometry_selected.hpp")
+                    ib.key_page = core::qsa_key_table(st);   // [claude 12-27] a view of the shared pool
+#endif
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
                     // the queries below read it only after the whole chunk is appended). STRATA_INDEXER_PER_TOKEN=1: the old
@@ -5792,16 +5812,18 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         // [claude] qsa-wmma: long calls on gfx1100 - the exact pre-filter (the same ids, qsa_select.hpp)
                         if (old_sel || !strata::kernels::qsa_block_select_prefilter(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512,
                                                                                     steps0, nb, rows, m.cap, s, m.sel_scores,
-                                                                                    si_o + (t0 - o0) * m.cap, m.cs, active)) {
+                                                                                    si_o + (t0 - o0) * m.cap, m.cs, active, ib.key_page)) {
                         if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512,
                                                                              steps0, nb, rows, s, m.sel_scores,
-                                                                             m.cs, active))
+                                                                             m.cs, active, ib.key_page)) {
+                            if (ib.key_page != nullptr) { err = "prefill: only the WMMA scorer reads the shared K/V pool's block keys (STRATA_SELECT_WMMA=1)"; return false; }
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512, steps0, nb,
                                                               rows, s, m.sel_scores, m.cs, active);
+                        }
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, rows, m.cap, s,
                                                         si_o + (t0 - o0) * m.cap, m.cs, active);
                         }
-                        strata::kernels::qsa_selrec(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512, steps0, nb, rows, m.cap,
+                        if (ib.key_page == nullptr) strata::kernels::qsa_selrec(st.idx_pooled, st.idx_dead, qi_o + (t0 - o0) * 512, steps0, nb, rows, m.cap,
                                                     si_o + (t0 - o0) * m.cap, active, m.cs);   // [claude] qsa-wmma: env-gated
                     }
 #else
@@ -5916,7 +5938,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         else
                             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                                      host_w, staged ? &m.stage : nullptr);
+                                      host_w, staged ? &m.stage : nullptr STRATA_PF_HEAD_STRIDE(st));
                         if (host_by_dma)
                             strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
                                                                 core::qsa_kv_format(st), p0 / s.page_size,
@@ -5931,8 +5953,10 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), m.cs);
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
-                    strata::core::flat_keys_only(st, "prefill");
-                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+#if __has_include("strata/core/geometry_selected.hpp")
+                    ib.key_page = core::qsa_key_table(st);   // [claude 12-27] a view of the shared pool
+#endif
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
                     // the queries below read it only after the whole chunk is appended). STRATA_INDEXER_PER_TOKEN=1: the old
@@ -5970,16 +5994,18 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         // [claude] qsa-wmma: long calls on gfx1100 - the exact pre-filter (the same ids, qsa_select.hpp)
                         if (old_sel || !strata::kernels::qsa_block_select_prefilter(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                                                     steps0, nb, rows, m.cap, s, m.sel_scores,
-                                                                                    m.sel_ids + t0 * m.cap, m.cs, active)) {
+                                                                                    m.sel_ids + t0 * m.cap, m.cs, active, ib.key_page)) {
                         if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                                              steps0, nb, rows, s, m.sel_scores,
-                                                                             m.cs, active))
+                                                                             m.cs, active, ib.key_page)) {
+                            if (ib.key_page != nullptr) { err = "prefill: only the WMMA scorer reads the shared K/V pool's block keys (STRATA_SELECT_WMMA=1)"; return false; }
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
                                                               rows, s, m.sel_scores, m.cs, active);
+                        }
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, rows, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
                         }
-                        strata::kernels::qsa_selrec(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb, rows, m.cap,
+                        if (ib.key_page == nullptr) strata::kernels::qsa_selrec(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb, rows, m.cap,
                                                     m.sel_ids + t0 * m.cap, active, m.cs);   // [claude] qsa-wmma: env-gated
                     }
 #else
@@ -6200,7 +6226,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         }
                         // this GPU's experts in id order, in batches of at most kMaxBatch experts of which at most a third of the
                         // ring is streamed (as the one-card walk); the other GPU's are not here (no rows: the dummy expert)
-                        const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                        const fused::NativeGeom ng = fused::native_geom(f);
                         size_t per = (size_t) std::max(1, m.ring / 3);
                         if (m.stager) per = std::min(per, (size_t) std::max(1, m.stager->kRing));
                         size_t k = seq_start[(size_t) l];
@@ -6444,7 +6470,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     const bool no_peer = !core::peer_portable();
                     const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
                     const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
-                                           fused::native_supported(mmq_gt, mmq_dt);
+                                           fused::native_covers(lay.fmt[(size_t) l]);
                     const bool fused_l = (use_mmq && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
                     // #583 / #954: the fused layout's GU/H/Xq hold the grouping tables and the int8 rows, sized for
                     // stream_all_min() - 1 tokens of MMQ's rows, so a layer that takes MMQ or the FP16 path at the FULL
@@ -6540,7 +6566,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                             help_remap(P.hids, P.flag_h + (size_t) l * NE, 1, P.ids_rh, T * K, (int) NE, ps);
                             fused::group(P.ids_rh, T * K, (int) K, ne_grp, P.hGU, P.hslot, P.hsrc, ps);
                             const auto& f = lay.fmt[(size_t) l];
-                            const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                            const fused::NativeGeom ng = fused::native_geom(f);
                             const size_t RP = (size_t) P.RP, pper = std::max<size_t>(1, RP / 3);
                             size_t pk = P.pseq_start[(size_t) l];
                             const size_t pend = P.pseq_start[(size_t) l + 1];
@@ -6661,7 +6687,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                                 struct MidCtx { PfTimer* pt; cudaStream_t cs; } mid{&pt, cs};
                                 if (pt.on) fused::set_mid_hook([](void* c) { auto* x = (MidCtx*) c; x->pt->mark(kPfGemmD, x->cs); }, &mid);
                                 const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                const fused::NativeGeom ng = fused::native_geom(f);
                                 if (fused::f16_on())
                                     fused::experts_native_f16(b, ng, ne_grp, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 else
@@ -7695,7 +7721,7 @@ bool Prefill::run_chunks(const int64_t* tokens, int64_t n, int64_t pos0, std::st
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
-                                strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                                strata::kernels::iq_dequant_gu_f16(f.mixed_gu() ? f.gu_type | (f.u_type + 1) << 16 : f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
                                                                    m.dq_gu[q], m.cs,
                                                                    f.tail_off ? (const float*) (blob_dev + f.tail_off) : nullptr);
                                 strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
@@ -8400,7 +8426,19 @@ bool Prefill::run_ahead(const int64_t* tokens, int64_t n, int64_t pos0, std::str
     return ok;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
 bool Prefill::run_rest(std::string& err) {
+    const int64_t a = held_.p0, b = held_.p0 + held_.T;
+    if (on_view && !on_view(ViewStep::split_begin, a, b, err)) return false;
+    const bool ok = run_rest_stages(err);
+    std::string e;
+    if (on_view && !on_view(ViewStep::split_end, a, ok ? b : a, e)) { if (ok) err = e; return false; }
+    return ok;
+}
+bool Prefill::run_rest_stages(std::string& err) {
+#else
+bool Prefill::run_rest(std::string& err) {
+#endif
     if (!held_.on) { err = "prefill: nothing is read ahead"; return false; }
     held_.on = false;
     Impl& m = *impl_;
@@ -8438,7 +8476,20 @@ bool Prefill::run_rest(std::string& err) {
 }
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
+std::function<bool(Prefill::ViewStep, int64_t, int64_t, std::string&)> Prefill::on_view;
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    const bool view = on_view && stage_lb_ == 0 && next_ != nullptr && !tp_active_ && !dp_active_;
+    if (view && !on_view(ViewStep::split_begin, pos0, pos0 + n, err)) return false;
+    const bool ok = run_stages(tokens, n, pos0, err);
+    std::string e;
+    if (view && !on_view(ViewStep::split_end, pos0, ok ? pos0 + n : pos0, e)) { if (ok) err = e; return false; }
+    return ok;
+}
+bool Prefill::run_stages(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+#else
+bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+#endif
 #if defined(STRATA_GPU_METAL)
     {
         const auto t0 = std::chrono::steady_clock::now();
@@ -9037,8 +9088,22 @@ bool Prefill::tp_pause_here(int64_t l, std::string& err) {
 }
 #endif
 
+#if __has_include("strata/core/geometry_selected.hpp")
 bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
                      int64_t min_last, std::string& err, bool exact) {
+    if (!on_view) return run_tp_pair(a, b, tokens, n, pos0, chunk, min_last, err, exact);
+    if (!on_view(ViewStep::pair_begin, pos0, pos0 + n, err)) return false;
+    const bool ok = run_tp_pair(a, b, tokens, n, pos0, chunk, min_last, err, exact);
+    std::string e;
+    if (!on_view(ViewStep::pair_end, pos0, ok ? pos0 + n : pos0, e)) { if (ok) err = e; return false; }
+    return ok;
+}
+bool Prefill::run_tp_pair(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
+                     int64_t min_last, std::string& err, bool exact) {
+#else
+bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, int64_t pos0, int64_t chunk,
+                     int64_t min_last, std::string& err, bool exact) {
+#endif
 #if STRATA_PF_POOL
     a.impl_->pool_refresh(); b.impl_->pool_refresh();   // [claude] q4pf2
 #endif
@@ -9088,7 +9153,7 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         }
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const auto& f = lay.fmt[(size_t) l];
-            if (!(mp.layer[(size_t) l] || mp.fo[(size_t) l]) || f.had_gu || f.had_d || !fused::native_supported(f.gu_type, f.d_type) ||
+            if (!(mp.layer[(size_t) l] || mp.fo[(size_t) l]) || f.had_gu || f.had_d || !fused::native_covers(f) ||
                 strata::kernels::cvec().covers(l)) {
                 err = "prefill TP: layer " + std::to_string((long long) l) + " is not on the fused native expert kernels (or is steered)";
                 return false;
@@ -9285,9 +9350,18 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
         for (int64_t q = F->qsa_ord0; q < F->qsa_ord0 + F->qsa_alloc; ++q) {
             core::QsaState& f = F->qsa_states[q];
             const core::QsaState& o = O.qsa_states[q];
-            strata::core::flat_keys_only(f, "prefill (state copy)"); strata::core::flat_keys_only(o, "prefill (state copy)");
-            const int64_t rows = std::min<int64_t>(f.idx_pooled_rows, pos0 / blk + 2);
-            cp(f.idx_pooled, o.idx_pooled, (size_t) (rows * Di) * 4);
+#if STRATA_PF_POOL
+            // [claude 12-27] views of the shared pool: the cells before pos0, both heads, and their keys are on this card already (whoever bound the
+            // tables fetched them); the running parts below are a session's own
+            const bool view = f.kv_pages != nullptr && o.kv_pages != nullptr;
+#else
+            constexpr bool view = false;
+#endif
+            if (!view) {
+                strata::core::flat_keys_only(f, "prefill (state copy)"); strata::core::flat_keys_only(o, "prefill (state copy)");
+                const int64_t rows = std::min<int64_t>(f.idx_pooled_rows, pos0 / blk + 2);
+                cp(f.idx_pooled, o.idx_pooled, (size_t) (rows * Di) * 4);
+            }
             cp(f.idx_tail, o.idx_tail, (size_t) ((blk - 1) * Di) * 4);
             cp(f.idx_dead, o.idx_dead, (size_t) Di * 4);
             cp(f.idx_block_pos, o.idx_block_pos, 4);
@@ -9297,7 +9371,8 @@ bool Prefill::run_tp(Prefill& a, Prefill& b, const int64_t* tokens, int64_t n, i
             // owner's: copied in [page][kv_head][PS][...] order (both page tables are the identity; a shared arena's
             // table was overwritten by the TP session, so it is written again first)
             // ([claude] q4ctx: an elastic pool is mapped past pos0 on both sides - kvt_ensure grows every pool before a prompt)
-            if (f.kv_mode == 0 && o.kv_mode == 0 && f.n_pages == o.n_pages) {
+            if (view) {
+            } else if (f.kv_mode == 0 && o.kv_mode == 0 && f.n_pages == o.n_pages) {
                 if (X.dp_foreign_shared_) strata::kernels::kv_ring_table(f.page_table, f.n_pages, f.n_slots, X.impl_->cs);
                 const uint64_t PS = (uint64_t) qs.page_size, HD = (uint64_t) g.head_dim;
                 const uint64_t np = std::min<uint64_t>((uint64_t) f.n_pages, ((uint64_t) pos0 + PS - 1) / PS);

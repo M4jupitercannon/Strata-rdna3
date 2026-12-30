@@ -106,7 +106,13 @@ constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_
               // the H epilogue write it for every path; no other format reads it)
               T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K, T_Q5_1 = GGML_TYPE_Q5_1, T_Q8_0 = GGML_TYPE_Q8_0,
               // [claude] q4pf: Qwen4-35B-A3B's down formats (Q5_K, Q6_K; K = n_ff 512 = two super-blocks), FP16 pair kernel only
-              T_Q6_K = GGML_TYPE_Q6_K;
+              T_Q6_K = GGML_TYPE_Q6_K, T_Q3_K = GGML_TYPE_Q3_K, T_Q2_K = GGML_TYPE_Q2_K, T_IQ1_S = GGML_TYPE_IQ1_S, T_IQ1_M = GGML_TYPE_IQ1_M;
+// [claude 12-28] the older types of 32-value blocks (one scale, four or five bits), read by the any-type kernel only
+constexpr int T_Q4_0 = GGML_TYPE_Q4_0, T_Q4_1 = GGML_TYPE_Q4_1, T_Q5_0 = GGML_TYPE_Q5_0;
+// not a type: native_h11p_kernel with each wave's type read from its geometry while it runs (T_ANY: the types without a
+// code book, T_ANYB: all of them)
+constexpr int T_ANY = -1, T_ANYB = -2;
+__host__ __device__ constexpr bool any_t(int t) { return t < 0; }
 static_assert(sizeof(block_q6_K) == 210, "the Q6_K block this file decodes");
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
@@ -118,21 +124,24 @@ static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeo
 __host__ __device__ constexpr int block_bytes(int t) {
     return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
          : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
-         : t == T_Q6_K ? 210 : 18;
+         : t == T_Q6_K ? 210 : t == T_Q3_K ? 110 : t == T_Q2_K ? 84 : t == T_IQ1_S ? 50 : t == T_IQ1_M ? 56 : t == T_Q4_1 ? 20 : t == T_Q5_0 ? 22 : 18;
 }
 // the formats with a minimum (w = d q + m), and the raw words a sub-block's load stage holds
-__host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
+__host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1 || t == T_Q4_1; }
 __host__ __device__ constexpr int raw_words(int t) {
-    return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q6_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : 5;
+    return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q6_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : t == T_Q3_K ? 18 : t == T_Q2_K ? 10 : t == T_Q5_0 ? 6 : any_t(t) ? 18 : 5;
 }
 // [claude] q4pf: the formats read a 256-value super-block at a time along K (a down in one of them needs n_ff % 256 == 0)
-__host__ __device__ constexpr bool kq_sb(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K; }
+__host__ __device__ constexpr bool kq_sb(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || t == T_Q3_K || t == T_Q2_K; }
 // [claude 12-19] iqd: IQ super-block formats taken as downs on the geometry builds (n_ff % 256 == 0)
-__host__ __device__ constexpr bool iq_sb_down(int t) { return t == T_IQ3_S || t == T_IQ3_XXS || t == T_IQ4_XS; }
+__host__ __device__ constexpr bool iq_sb_down(int t) {
+    return t == T_IQ3_S || t == T_IQ3_XXS || t == T_IQ4_XS || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ1_S || t == T_IQ1_M;
+}
+__host__ __device__ constexpr bool iq1(int t) { return t == T_IQ1_S || t == T_IQ1_M; }   // [claude 12-28] no sign table: codes 0..2 and a shift
 __host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S; }
 __host__ __device__ constexpr int grid_bytes(int t) {
     return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
-         : t == T_IQ3_S ? 512 * 4 : 0;
+         : t == T_IQ3_S ? 512 * 4 : iq1(t) ? 2048 * 4 : 0;
 }
 __host__ __device__ constexpr size_t smem_bytes(int t, int ww, int astages = ASTAGES) {
     return (size_t) 2 * weight_rows(ww) * (WLD + 16) + (size_t) astages * tile_rows(ww) * AB +
@@ -372,10 +381,36 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
         for (int k = 0; k < 4; ++k) w[k] = ld32a(bp + 8 + 4 * k);
         w[4] = ld32a(bp + 4);
         w[5] = ld32a(bp);
+    } else if constexpr (T == T_Q4_0 || T == T_Q4_1 || T == T_Q5_0) {   // d [m] [qh] qs[16]
+        constexpr int HD = T == T_Q4_0 ? 2 : T == T_Q4_1 ? 4 : 6;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) w[k] = ld32(bp + HD + 4 * k);
+        w[4] = T == T_Q4_1 ? ld32(bp) : ld16(bp);
+        if constexpr (T == T_Q5_0) w[5] = ld32(bp + 2);
     } else if constexpr (T == T_Q8_0) {   // d, qs[32]
 #pragma unroll
         for (int k = 0; k < 8; ++k) w[k] = ld32(bp + 2 + 4 * k);
         w[8] = ld16(bp);
+    } else if constexpr (T == T_IQ1_S) {   // d, qs[32], qh[8] (u16)
+        w[0] = ld32(bp + 2 + 4 * ib); w[1] = ld16(bp + 34 + 2 * ib) | (ld16(bp) << 16);
+    } else if constexpr (T == T_IQ1_M) {   // qs[32], qh[16], scales[4] (u16: two 6-bit scale pairs, d in the four top nibbles)
+        w[0] = ld32(bp + 4 * ib);
+        w[1] = ld16(bp + 32 + 2 * ib) | (((ld16(bp + 48 + 2 * (ib >> 1)) >> (6 * (ib & 1))) & 63) << 16);
+        w[2] = (ld16(bp + 48) >> 12) | ((ld16(bp + 50) >> 8) & 0x00F0) | ((ld16(bp + 52) >> 4) & 0x0F00) | (ld16(bp + 54) & 0xF000);
+    } else if constexpr (T == T_Q3_K) {   // hmask[32], qs[64], scales[12], d
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { w[k] = ld32a(bp + 32 + 32 * (ib >> 2) + 4 * k); w[8 + k] = ld32a(bp + 4 * k); }
+        const uint8_t* sc = bp + 96;
+        const int i0 = 2 * ib, i1 = i0 + 1;
+        const uint32_t s0 = ((sc[i0 & 7] >> (4 * (i0 >> 3))) & 15) | (((sc[8 + (i0 & 3)] >> (2 * (i0 >> 2))) & 3) << 4);
+        const uint32_t s1 = ((sc[i1 & 7] >> (4 * (i1 >> 3))) & 15) | (((sc[8 + (i1 & 3)] >> (2 * (i1 >> 2))) & 3) << 4);
+        w[16] = ld16(bp + 108) | (s0 << 16) | (s1 << 24);
+        w[17] = (uint32_t) ib;
+    } else if constexpr (T == T_Q2_K) {   // scales[16] (scale | min << 4 a 16 values), qs[64], d, dmin
+#pragma unroll
+        for (int k = 0; k < 8; ++k) w[k] = ld32a(bp + 16 + 32 * (ib >> 2) + 4 * k);
+        w[8] = ld32a(bp + 80);
+        w[9] = ld16(bp + 2 * ib) | ((uint32_t) (2 * (ib & 3)) << 16);
     } else {   // Q2_0
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp);
     }
@@ -421,6 +456,16 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
         }
         s0 = half_at(w[5]);
         s1 = half_at(w[5] >> 16);
+    } else if constexpr (T == T_Q4_0 || T == T_Q4_1 || T == T_Q5_0) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            uint32_t u = (w[k & 3] >> (4 * (k >> 2))) & 0x0F0F0F0Fu;
+            if constexpr (T == T_Q5_0) u |= ((((w[5] >> (4 * k)) & 0xF) * 0x00204081u) & 0x01010101u) << 4;
+            if constexpr (T != T_Q4_1) u = ((u | 0x80808080u) - (T == T_Q4_0 ? 0x08080808u : 0x10101010u)) ^ 0x80808080u;
+            q[k] = u;
+        }
+        s0 = s1 = half_at(w[4]);
+        if constexpr (T == T_Q4_1) s1 = half_at(w[4] >> 16);
     } else if constexpr (T == T_Q8_0) {
 #pragma unroll
         for (int k = 0; k < 8; ++k) q[k] = w[k];
@@ -500,6 +545,40 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
 #pragma unroll
         for (int k = 0; k < 4; ++k) table16(w[k], kv, q[k], q[4 + k]);
         s0 = s1 = T == T_IQ4_XS ? half_at(w[4]) * (float) ((int) (w[4] >> 16) - 32) : half_at(w[4]);
+    } else if constexpr (iq1(T)) {
+        // w = d (2 sc + 1) (code - 1 +- 1/8): the int8 value 8 code - 8 +- 1 and an eighth of the scale, exactly
+        const uint32_t* g = (const uint32_t*) grid;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t hi = T == T_IQ1_S ? (w[1] >> (3 * l)) & 7 : (w[1] >> (4 * l)) & 7;
+            const uint32_t e = g[((w[0] >> (8 * l)) & 255) | (hi << 8)];
+            const bool neg = T == T_IQ1_S ? (w[1] & 0x8000u) != 0 : ((w[1] >> (4 * l + 3)) & 1) != 0;
+            const uint32_t sub = neg ? 0x09090909u : 0x07070707u;
+            q[2 * l]     = ((((e & 0x0F0F0F0Fu) << 3) | 0x80808080u) - sub) ^ 0x80808080u;
+            q[2 * l + 1] = (((((e >> 4) & 0x0F0F0F0Fu) << 3) | 0x80808080u) - sub) ^ 0x80808080u;
+        }
+        if constexpr (T == T_IQ1_S) s0 = s1 = half_at(w[1] >> 16) * (float) (2 * ((w[1] >> 12) & 7) + 1) * 0.125f;
+        else {
+            s0 = half_at(w[2]) * (float) (2 * ((w[1] >> 16) & 7) + 1) * 0.125f;
+            s1 = half_at(w[2]) * (float) (2 * ((w[1] >> 19) & 7) + 1) * 0.125f;
+        }
+    } else if constexpr (T == T_Q3_K) {   // (2 low bits | the high bit << 2) - 4
+        const uint32_t ib = w[17], sl = 2 * (ib & 3);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t u = ((w[k] >> sl) & 0x03030303u) | (((w[8 + k] >> ib) & 0x01010101u) << 2);
+            q[k] = ((u | 0x80808080u) - 0x04040404u) ^ 0x80808080u;
+        }
+        const float d = half_at(w[16]);
+        s0 = d * (float) ((int) ((w[16] >> 16) & 255) - 32);
+        s1 = d * (float) ((int) (w[16] >> 24) - 32);
+    } else if constexpr (T == T_Q2_K) {   // the minimum is per 16 values too: put() takes it from w[8], w[9]
+        const uint32_t sl = w[9] >> 16;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) q[k] = (w[k] >> sl) & 0x03030303u;
+        const float d = half_at(w[8]);
+        s0 = d * (float) (w[9] & 15);
+        s1 = d * (float) ((w[9] >> 8) & 15);
     } else {   // Q2_0: code - 1 via a byte table {-1, 0, 1, 2}
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
@@ -519,6 +598,9 @@ template <int T> __device__ __forceinline__ const void* grid_src() {
     else if constexpr (T == T_IQ2_S) return iq2s_grid;
     else if constexpr (T == T_IQ3_XXS) return iq3xxs_grid;
     else if constexpr (T == T_IQ3_S) return iq3s_grid;
+#if defined(__HIPCC__)
+    else if constexpr (iq1(T)) return iq1s_grid_gpu;
+#endif
     else return nullptr;
 }
 #endif
@@ -1468,6 +1550,75 @@ __host__ __device__ constexpr bool quad_fits(int t) { return grid_bytes(t) <= 40
 __host__ __device__ constexpr int nh_wpe(int t, bool gu, int nt) {
     return STRATA_NH_WPE && nt == 2 && ((!gu && t == T_Q2_0) || (STRATA_NH_WPE > 1 && gu && (t == T_IQ2_XXS || t == T_IQ2_XS))) ? 6 : 1;
 }
+// a decoded unit as 16 words of packed FP16, its scale (and minimum) applied: a code byte c (int8) as the half
+// 1024 + (c ^ 128) by byte permute, minus 1152 (exact for |c| <= 128), then one packed FMA with the scale (and minimum) as
+// halves - ~7 VALU per 4 values where the FP32 route took ~18 (the scale rounds once to FP16: <= 2^-11 relative, per block)
+template <int T, int NW>
+__device__ __forceinline__ void nh_halves(const uint32_t (&raw)[NW], const uint32_t (&q)[8], float s0, float s1, uint32_t (&hw)[16]) {
+    constexpr bool K16 = per16(T) || T == T_Q6_K || T == T_Q3_K || T == T_Q2_K || T == T_IQ1_M;           // [claude] q4pf: Q6_K's scale per 16 values
+    const nh_h2 sa = {(_Float16) s0, (_Float16) s0};
+    const nh_h2 sb = {(_Float16) (K16 ? s1 : s0), (_Float16) (K16 ? s1 : s0)};
+    const _Float16 mh = (_Float16) (has_min(T) ? s1 : 0.0f);
+    nh_h2 mn2 = {mh, mh}, mn3 = mn2;
+    if constexpr (T == T_Q2_K) {
+        const float dm2 = half_at(raw[8] >> 16);
+        const _Float16 m0 = (_Float16) -(dm2 * (float) ((raw[9] >> 4) & 15)), m1 = (_Float16) -(dm2 * (float) ((raw[9] >> 12) & 15));
+        mn2 = nh_h2{m0, m0}; mn3 = nh_h2{m1, m1};
+    }
+    const nh_h2 off = {(_Float16) -1152.0f, (_Float16) -1152.0f};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t u = q[k] ^ 0x80808080u;
+        const uint32_t lo = __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u);   // halves 1024 + u0, 1024 + u1
+        const uint32_t hi = __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u);   // halves 1024 + u2, 1024 + u3
+        const nh_h2 sc = (K16 && k >= 4) ? sb : sa;
+        const nh_h2 a0 = __builtin_bit_cast(nh_h2, lo) + off, a1 = __builtin_bit_cast(nh_h2, hi) + off;
+        const nh_h2 mn = k >= 4 ? mn3 : mn2;
+        hw[2 * k] = __builtin_bit_cast(uint32_t, a0 * sc + mn);
+        hw[2 * k + 1] = __builtin_bit_cast(uint32_t, a1 * sc + mn);
+    }
+}
+// [claude 12-28] T_ANY: what a wave needs of ITS type, chosen while it runs (a wave holds rows of one matrix, so the switch
+// is one scalar jump).  Units are 32 values: s the 64-value stage, uj its half
+#define NH_ANY_T(X) X(2) X(3) X(6) X(7) X(8) X(10) X(11) X(12) X(13) X(14) X(20) X(23)
+#define NH_ANY_B(X) X(16) X(17) X(18) X(19) X(21) X(22) X(29)
+__host__ __device__ constexpr bool any_listed(int t) {
+    return t == 2 || t == 3 || (t >= 6 && t <= 8) || (t >= 10 && t <= 14) || (t >= 16 && t <= 23) || t == 29;
+}
+template <int T> __device__ __forceinline__ void any_load1(const uint8_t* row, int s, int uj, uint32_t (&raw)[18]) {
+    if constexpr (kq_sb(T) || iq_sb_down(T)) load_unit<T>(row + (s >> 2) * block_bytes(T), 2 * (s & 3) + uj, raw);
+    else load_unit<T>(row + (2 * s + uj) * block_bytes(T), 0, raw);
+}
+template <bool BOOK> __device__ __forceinline__ void any_load(int ty, const uint8_t* row, int s, int uj, uint32_t (&raw)[18]) {
+#define X(T) case T: any_load1<T>(row, s, uj, raw); break;
+    switch (ty) {
+        NH_ANY_T(X)
+        default: if constexpr (BOOK) switch (ty) { NH_ANY_B(X) default: break; } break;
+    }
+#undef X
+}
+template <bool BOOK> __device__ __forceinline__ void any_halves(int ty, const uint32_t (&raw)[18], const uint8_t* grid, const uint32_t (&kv)[4],
+                                                                const uint4* sg7, const uint4* sg8, uint32_t (&hw)[16]) {
+    uint32_t q[8];
+    float s0, s1;
+#define X(T) case T: convert<T>(raw, grid, kv, q, s0, s1, sign_entries(T) == 256 ? sg8 : sg7); nh_halves<T>(raw, q, s0, s1, hw); break;
+    switch (ty) {
+        NH_ANY_T(X)
+        default: if constexpr (BOOK) switch (ty) { NH_ANY_B(X) default: break; } break;
+    }
+#undef X
+}
+__device__ __forceinline__ const uint32_t* any_grid_src(int t) {
+    switch (t) {
+        case T_IQ2_XXS: return (const uint32_t*) grid_src<T_IQ2_XXS>();
+        case T_IQ2_XS: return (const uint32_t*) grid_src<T_IQ2_XS>();
+        case T_IQ2_S: return (const uint32_t*) grid_src<T_IQ2_S>();
+        case T_IQ3_XXS: return (const uint32_t*) grid_src<T_IQ3_XXS>();
+        case T_IQ3_S: return (const uint32_t*) grid_src<T_IQ3_S>();
+        default: return (const uint32_t*) grid_src<T_IQ1_S>();
+    }
+}
+
 template <int WT, bool GU, int NT = 2>
 __global__ void __launch_bounds__(128 * NT) __attribute__((amdgpu_waves_per_eu(nh_wpe(WT, GU, NT))))
 native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
@@ -1476,12 +1627,12 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     constexpr int NS = KD / 64;
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / NW_ROWS;
     constexpr int BS = block_bytes(WT);
-    constexpr bool K16 = per16(WT) || WT == T_Q6_K;           // [claude] q4pf: Q6_K's scale per 16 values
+    constexpr bool ANY = any_t(WT), BOOK = WT == T_ANYB;
     // [claude] q4pf: the formats read a super-block at a time along K (gate/up; the K-quant downs of Qwen4's packs)
     // [claude 12-19] iqd: the IQ super-block downs (UD-IQ3_XXS: IQ3_S / IQ4_XS) read like their gate/up
     constexpr bool SB = (GU && WT != T_Q8_0) || kq_sb(WT) || iq_sb_down(WT);   // [claude 12-13] q8pf: Q8_0 gate/up has 32-value blocks
     static_assert(!SB || KD % 256 == 0, "a super-block format along K needs whole super-blocks");
-    constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
+    constexpr int GB = BOOK ? 16384 : grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;   // (two books of 8 KB at most)
     constexpr int TP = NT * kTileRows;                    // tokens of a work item
     constexpr int NTH = 128 * NT;                         // threads (NW_THREADS at NT = 2)
     __shared__ __align__(32) _Float16 smem[(NW_ROWS + TP) * HLD];
@@ -1490,18 +1641,32 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     // [claude] HG (STRATA_NH_HGRID, NT = 2): the codebook as FP16 values (twice its bytes) and a sign entry as the FP16
     // sign bits of its 8 values, so a code group is one XOR and one packed FMA a value pair: the values are the same
     // (+-g exactly, g a small integer) and so is the one rounding of +-g * scale - bitwise the int8 route's
-    constexpr bool HG = STRATA_NH_HGRID && NT == 2 && grid_bytes(WT) > 0;
+    constexpr bool HG = STRATA_NH_HGRID && NT == 2 && grid_bytes(WT) > 0 && !iq1(WT);
     __shared__ __align__(16) uint8_t sgrid[HG ? 2 * GB : GB];
     // [claude] the 8-bit sign formats (IQ2_S, IQ3_S) under HG: one 16-entry table of 4-sign masks (two words) indexed by
     // each nibble - 128 B instead of 4 KB, so IQ3_S's item fits three blocks a WGP
     constexpr bool SS = HG && sign_entries(WT) == 256;
     constexpr int SGN = SS ? 8 : (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S)
-                            ? sign_entries(WT) : 1;
+                            ? sign_entries(WT) : BOOK ? 128 + 256 : 1;   // T_ANYB: the 7-bit formats' table, then the 8-bit ones'
     __shared__ __align__(16) uint4 ssign[SGN];
     __shared__ int srow[TP];
     __shared__ int spp[kMaxBatch + 1];                    // work pairs before each expert of the batch
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
+    // T_ANY: the wave's type; gate / up rows go to the waves by turns, so that a wave decodes one matrix
+    int wty = 0, wgrid = 0;
+#if STRATA_FUSED_GEO_SEL
+    if constexpr (ANY) wty = GU ? ((wave & 1) ? geo.u_type : geo.gu_type) : geo.d_type;
+    if constexpr (BOOK) {
+        const int t0 = GU ? geo.gu_type : geo.d_type, t1 = GU ? geo.u_type : t0, b0 = grid_bytes(t0), b1 = t1 == t0 ? 0 : grid_bytes(t1);
+        if (GU && (wave & 1) && t1 != t0) wgrid = b0;
+        const uint32_t* gs = b0 ? any_grid_src(t0) : nullptr;
+        for (int i = tid; i < b0 / 4; i += NTH) ((uint32_t*) sgrid)[i] = gs[i];
+        gs = b1 ? any_grid_src(t1) : nullptr;
+        for (int i = tid; i < b1 / 4; i += NTH) ((uint32_t*) (sgrid + b0))[i] = gs[i];
+        for (int i = tid; i < SGN; i += NTH) ssign[i] = i < 128 ? sign_entry(i, true) : sign_entry(i - 128, false);
+    }
+#endif
     if constexpr (grid_bytes(WT) > 0) {
         const uint32_t* gs = (const uint32_t*) grid_src<WT>();
         if constexpr (HG) {   // byte i of the codebook -> half i
@@ -1515,7 +1680,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             for (int i = tid; i < grid_bytes(WT) / 4; i += NTH) ((uint32_t*) sgrid)[i] = gs[i];
         }
     }
-    if constexpr (SGN > 1) {
+    if constexpr (SGN > 1 && !ANY) {
         if constexpr (SS) {   // nibble n: values 0-3 of a group, {values 0-1, values 2-3}
             uint2* t = reinterpret_cast<uint2*>(ssign);
             for (int i = tid; i < 16; i += NTH)
@@ -1541,12 +1706,13 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         for (int i = 1; i <= ne; ++i) spp[i] += spp[i - 1];
     }
     uint32_t kv[4] = {0, 0, 0, 0};
-    if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
+    if constexpr (ANY || WT == T_IQ4_XS || WT == T_IQ4_NL) {
 #pragma unroll
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
     }
     __syncthreads();
-    const int ur = tid >> 1, uj = tid & 1;                // decode unit: row ur, values 32 uj ..; B: token ur, 32 uj ..
+    // decode unit: row ur, values 32 uj ..; B: token ur, 32 uj ..
+    const int ur = ANY && GU ? 2 * (16 * (wave >> 1) + (lane >> 1)) + (wave & 1) : tid >> 1, uj = tid & 1;
     const bool dec = NT == 2 || tid < NW_THREADS;         // NT = 4: threads 256.. stage B only
     const int nwork = spp[ne] * NFB;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
@@ -1562,7 +1728,12 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         const uint8_t* blob = b.blob[e - b.e0];
         const int rbase = fb * NW_ROWS;
         const int ud = dec ? ur : 0;                      // the decode row (B-only threads: any valid row, unused)
-        const uint8_t* wrow = GU ? blob + ((ud & 1) ? geo.up_off : 0) + (size_t) (fb * (NW_ROWS / 2) + (ud >> 1)) * geo.gu_row
+#if STRATA_FUSED_GEO_SEL
+        const size_t gu_row = ANY && (ud & 1) ? geo.u_row : geo.gu_row;
+#else
+        const size_t gu_row = geo.gu_row;
+#endif
+        const uint8_t* wrow = GU ? blob + ((ud & 1) ? geo.up_off : 0) + (size_t) (fb * (NW_ROWS / 2) + (ud >> 1)) * gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ud) * geo.d_row;
         auto unit = [&](int s) -> const uint8_t* {
             if (SB) return wrow + (s >> 2) * BS;
@@ -1571,6 +1742,14 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         auto sub = [&](int s) { return SB ? 2 * (s & 3) + uj : uj; };
         auto put = [&](const uint32_t (&raw)[raw_words(WT)]) {
             if (!dec) return;
+            if constexpr (ANY) {
+                uint32_t hw[16];
+                any_halves<BOOK>(wty, raw, sgrid + wgrid, kv, ssign, ssign + (BOOK ? 128 : 0), hw);
+                uint4* d = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
+                return;
+            } else {
             if constexpr (HG || (STRATA_NH_Q2FAST && WT == T_Q2_0)) {
                 uint32_t hw[16];
                 put_fast<WT, SS>(raw, sgrid, ssign, hw);
@@ -1582,28 +1761,16 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             uint32_t q[8];
             float s0, s1;
             convert<WT>(raw, sgrid, kv, q, s0, s1, ssign);
-            // packed FP16: a code byte c (int8) as the half 1024 + (c ^ 128) by byte permute, minus 1152 (exact for
-            // |c| <= 128), then one packed FMA with the scale (and minimum) as halves - ~7 VALU per 4 values where the
-            // FP32 route took ~18 (the scale rounds once to FP16: <= 2^-11 relative, per block)
-            const nh_h2 sa = {(_Float16) s0, (_Float16) s0};
-            const nh_h2 sb = {(_Float16) (K16 ? s1 : s0), (_Float16) (K16 ? s1 : s0)};
-            const _Float16 mh = (_Float16) (has_min(WT) ? s1 : 0.0f);
-            const nh_h2 mn2 = {mh, mh};
-            const nh_h2 off = {(_Float16) -1152.0f, (_Float16) -1152.0f};
             uint32_t hw[16];
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const uint32_t u = q[k] ^ 0x80808080u;
-                const uint32_t lo = __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u);   // halves 1024 + u0, 1024 + u1
-                const uint32_t hi = __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u);   // halves 1024 + u2, 1024 + u3
-                const nh_h2 sc = (K16 && k >= 4) ? sb : sa;
-                const nh_h2 a0 = __builtin_bit_cast(nh_h2, lo) + off, a1 = __builtin_bit_cast(nh_h2, hi) + off;
-                hw[2 * k] = __builtin_bit_cast(uint32_t, a0 * sc + mn2);
-                hw[2 * k + 1] = __builtin_bit_cast(uint32_t, a1 * sc + mn2);
-            }
+            nh_halves<WT>(raw, q, s0, s1, hw);
             uint4* d = reinterpret_cast<uint4*>(&wt[ur][32 * uj]);
 #pragma unroll
             for (int k = 0; k < 4; ++k) d[k] = make_uint4(hw[4 * k], hw[4 * k + 1], hw[4 * k + 2], hw[4 * k + 3]);
+            }
+        };
+        auto load = [&](int s, uint32_t (&w)[raw_words(WT)]) {
+            if constexpr (ANY) any_load<BOOK>(wty, wrow, s, uj, w);
+            else load_unit<WT>(unit(s), sub(s), w);
         };
         __syncthreads();                                  // the previous item is done with the buffers
         if (tid < TP) {
@@ -1611,7 +1778,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             srow[tid] = GU ? src[r] : r;
         }
         uint32_t raw[raw_words(WT)] = {};
-        if (dec) load_unit<WT>(unit(0), sub(0), raw);
+        if (dec) load(0, raw);
         __syncthreads();                                  // srow
         const uint4* bsrc = reinterpret_cast<const uint4*>(act + (size_t) srow[ur] * KD + 32 * uj);
         uint4 b0 = bsrc[0], b1 = bsrc[1], b2 = bsrc[2], b3 = bsrc[3];
@@ -1619,7 +1786,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         put(raw);
         bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
         if (NS > 1) {
-            if (dec) load_unit<WT>(unit(1), sub(1), raw);
+            if (dec) load(1, raw);
             b0 = bsrc[8]; b1 = bsrc[9]; b2 = bsrc[10]; b3 = bsrc[11];   // + 64 values
         }
         const bool on = 64 * wn < nrows;
@@ -1678,7 +1845,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                 put(raw);
                 bdst[0] = b0; bdst[1] = b1; bdst[2] = b2; bdst[3] = b3;
                 if (s + 2 < NS) {
-                    if (dec) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                    if (dec) load(s + 2, raw);
                     b0 = bsrc[8 * (s + 2)]; b1 = bsrc[8 * (s + 2) + 1]; b2 = bsrc[8 * (s + 2) + 2]; b3 = bsrc[8 * (s + 2) + 3];
                 }
             }
@@ -2105,15 +2272,16 @@ template <int... Ts> struct KqTypes {
         return ((t == Ts ? (f(std::integral_constant<int, Ts>{}), true) : false) || ...);
     }
 };
-using KqGuTypes = KqTypes<T_Q4_K, T_Q5_K, T_IQ4_XS, T_Q6_K, T_IQ3_XXS, T_IQ3_S>;
-using KqDTypes = KqTypes<T_Q5_K, T_Q6_K, T_Q4_K, T_IQ3_S, T_IQ4_XS>;
+// [claude 12-28] every type of the published files, on both sides
+using KqGuTypes = KqTypes<T_Q4_K, T_Q5_K, T_IQ4_XS, T_Q6_K, T_IQ3_XXS, T_IQ3_S, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ1_M, T_IQ1_S, T_Q3_K, T_Q2_K>;
+using KqDTypes = KqTypes<T_Q5_K, T_Q6_K, T_Q4_K, T_IQ3_S, T_IQ4_XS, T_IQ3_XXS, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_Q3_K, T_Q2_K>;
 #endif
 bool kq_pair_shape(int gu_type, int d_type) {
 #if defined(__HIPCC__) && STRATA_FUSED_GEO_SEL
     if constexpr (!kKqDown) return false;
     static const bool q8 = [] { const char* v = std::getenv("STRATA_PF_Q8_PAIRS"); return v == nullptr || v[0] != '0'; }();
     if (q8 && gu_type == T_Q8_0 && d_type == T_Q8_0) return true;
-    return KqGuTypes::has(gu_type) && KqDTypes::has(d_type);
+    return any_listed(gu_type) && any_listed(d_type);   // [claude 12-28] a type without a kernel of its own runs in the any-type one
 #elif defined(__HIPCC__)
     if constexpr (!kKqDown) return false;
     // [claude 12-14] q6pf: unsloth UD-Q6_K_XL keeps gate/up in Q6_K too (the down kernel's Q6_K decode, per-16 scales)
@@ -2153,6 +2321,14 @@ bool kq_shape_supported(int gu_type, int d_type) {
 }
 #endif
 
+bool native_supported3(int g_type, int u_type, int d_type) {
+    if (g_type == u_type) return native_supported(g_type, d_type);
+#if STRATA_FUSED_GEO_SEL
+    return kq_shape_supported(g_type, d_type) && kq_shape_supported(u_type, d_type);
+#else
+    return false;
+#endif
+}
 bool native_supported(int gu_type, int d_type) {
 #if STRATA_FUSED_GEO_SEL
     if constexpr (!strata::core::kFlashNextShape) return kq_shape_supported(gu_type, d_type);   // [claude] q4pf (above)
@@ -2368,6 +2544,10 @@ template <int T, bool GU> int nh_blocks(int fixed) {
 }
 #endif
 
+#if defined(__HIPCC__)
+constexpr bool h11_type(int t) { return !iq1(t) && t != T_Q3_K && t != T_Q2_K; }   // [claude 12-28] kq_shape_supported asks STRATA_PF_F16=2 for the others
+#endif
+
 void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xh,
                         const int32_t* src, void* hh, float* dm, void* stream) {
 #if defined(__HIPCC__)
@@ -2431,10 +2611,23 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
 #define STRATA_NH_GU(T) do { bool qd_ = false; \
                              if constexpr (quad_fits(T)) { if (quad && (pair_mask & 1)) { native_h11p_kernel<T, true, 4><<<gq_gu, 512, 0, s>>>(b, g, tb, x, src, h, nullptr); qd_ = true; } } \
                              if (qd_) {} else if (pgu) native_h11p_kernel<T, true><<<STRATA_GP_GU(T), NW_THREADS, 0, s>>>(b, g, tb, x, src, h, nullptr); \
-                             else native_h11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, x, src, h, nullptr); } while (0)
+                             else if constexpr (h11_type(T)) native_h11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, x, src, h, nullptr); } while (0)
 #if STRATA_FUSED_GEO_SEL
     bool gu_listed = false;
-    if constexpr (kKqDown) {
+    // [claude 12-28] STRATA_PF_ANY=2: every layer in the any-type kernels (a comparison); 1 (default): where no other kernel is
+    static const int any_mode = [] { const char* v = std::getenv("STRATA_PF_ANY"); return v ? std::atoi(v) : 1; }();
+    const bool mixed_gu = g.u_type >= 0 && g.u_type != g.gu_type;
+    const bool any_gu = pgu && (any_mode == 2 || mixed_gu || !(g.gu_type == T_Q8_0 || KqGuTypes::has(g.gu_type)));
+    const bool any_d = pd && (any_mode == 2 || !(g.d_type == T_Q8_0 || KqDTypes::has(g.d_type)));
+    if (mixed_gu && !pgu) strata::kernels::launch_failed("prefill fused experts (FP16): gate %d and up %d need STRATA_PF_F16=2\n", g.gu_type, g.u_type);
+    NativeGeom ga = g;
+    if (ga.u_type < 0) { ga.u_type = g.gu_type; ga.u_row = g.gu_row; }
+    if constexpr (kKqDown) if (any_gu) {
+        gu_listed = true;
+        if (grid_bytes(ga.gu_type) || grid_bytes(ga.u_type)) native_h11p_kernel<T_ANYB, true><<<STRATA_GP_GU(T_ANYB), NW_THREADS, 0, s>>>(b, ga, tb, x, src, h, nullptr);
+        else native_h11p_kernel<T_ANY, true><<<STRATA_GP_GU(T_ANY), NW_THREADS, 0, s>>>(b, ga, tb, x, src, h, nullptr);
+    }
+    if constexpr (kKqDown) if (!gu_listed) {
         if (g.gu_type == T_Q8_0) { STRATA_NH_GU(T_Q8_0); gu_listed = true; }
         else gu_listed = KqGuTypes::launch(g.gu_type, [&](auto tc) { constexpr int TT = decltype(tc)::value; STRATA_NH_GU(TT); });
     }
@@ -2459,7 +2652,7 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
 #define STRATA_NH_D(T) do { bool qd_ = false; \
                             if constexpr (quad_fits(T)) { if (quad && (pair_mask & 2)) { native_h11p_kernel<T, false, 4><<<gq_d, 512, 0, s>>>(b, g, tb, h, src, nullptr, dm); qd_ = true; } } \
                             if (qd_) {} else if (pd) native_h11p_kernel<T, false><<<STRATA_GP_D(T), NW_THREADS, 0, s>>>(b, g, tb, h, src, nullptr, dm); \
-                            else native_h11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, h, src, nullptr, dm); } while (0)
+                            else if constexpr (h11_type(T)) native_h11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, h, src, nullptr, dm); } while (0)
 #if STRATA_FUSED_GEO_SEL
     // [claude] q4pf: the K-quant downs (a generic lambda, so a shape without whole super-blocks along n_ff instantiates none)
     auto kq_down = [&](auto on) -> bool {
@@ -2469,7 +2662,13 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
         }
         return false;
     };
-    if (kq_down(std::integral_constant<bool, kKqDown>{})) {}
+    bool d_done = false;
+    if constexpr (kKqDown) if (any_d) {
+        d_done = true;
+        if (grid_bytes(g.d_type)) native_h11p_kernel<T_ANYB, false><<<STRATA_GP_D(T_ANYB), NW_THREADS, 0, s>>>(b, ga, tb, h, src, nullptr, dm);
+        else native_h11p_kernel<T_ANY, false><<<STRATA_GP_D(T_ANY), NW_THREADS, 0, s>>>(b, ga, tb, h, src, nullptr, dm);
+    }
+    if (d_done || kq_down(std::integral_constant<bool, kKqDown>{})) {}
     else
 #endif
     if (g.d_type == T_Q2_0) STRATA_NH_D(T_Q2_0);

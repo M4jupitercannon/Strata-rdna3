@@ -25,6 +25,7 @@
 #include "tq_lut_i8.cuh"       // int8 copy of the trellis codebook (one global scale) for the dp4a dot
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <utility>
@@ -736,6 +737,24 @@ template<> struct Fmt<23> { static constexpr int qk = 256, ipb = 8, step = 4;
     __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_xs_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<22> { static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_s_q8_1(v, y, kbx, iqs); } };
+#if __has_include("strata/core/geometry_selected.hpp")
+template<> struct Fmt<19> { static constexpr int qk = 256, ipb = 8, step = 1;   // IQ1_S
+    __device__ static Prod dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
+        const block_iq1_s* b = (const block_iq1_s*) v + kbx;
+        const int qs_v = get_int_b2(b->qs, iqs), qh = b->qh[iqs];
+        const uint8_t* qs = (const uint8_t*) &qs_v;
+        int sumi = 0, sumy = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int grid = iq1s_grid_gpu[qs[l] | (((qh >> 3 * l) & 7) << 8)];
+            const int u0 = get_int_b4(y[iqs].qs, 2 * l), u1 = get_int_b4(y[iqs].qs, 2 * l + 1);
+            sumi = ggml_cuda_dp4a((grid >> 4) & 0x0F0F0F0F, u1, ggml_cuda_dp4a(grid & 0x0F0F0F0F, u0, sumi));
+            sumy = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, sumy));
+        }
+        const float delta = (qh & 0x8000) ? -1.0f - IQ1S_DELTA : -1.0f + IQ1S_DELTA;
+        return Prod{__half2float(b->d) * __low2float(y[iqs].ds), ((float) sumi + delta * (float) sumy) * (float) (((qh >> 11) & 0x0E) + 1)};
+    } };
+#endif
 template<> struct Fmt<29> { static constexpr int qk = 256, ipb = 8, step = 1;
     __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_m_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
@@ -744,6 +763,13 @@ template<> struct Fmt<12> { static constexpr int qk = 256, ipb = QI4_K / VDR_Q4_
     __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<13> { static constexpr int qk = 256, ipb = QI5_K / VDR_Q5_K, step = VDR_Q5_K;
     __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_K_q8_1(v, y, kbx, iqs); } };
+#if __has_include("strata/core/geometry_selected.hpp")   // [claude 12-28] Q2_K / Q3_K experts: S27<10> / S27<11> below, in every path
+template<int TY> struct S27;
+template<> struct Fmt<10> { static constexpr int qk = 256, ipb = QI2_K, step = 1;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs); };
+template<> struct Fmt<11> { static constexpr int qk = 256, ipb = QI3_K, step = 1;
+    __device__ static Prod dot(const void* v, const block_q8_1* y, int kbx, int iqs); };
+#endif
 template<> struct Fmt<14> { static constexpr int qk = 256, ipb = QI6_K / VDR_Q6_K, step = VDR_Q6_K;
     __device__ static auto dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q6_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<7> { static constexpr int qk = 32, ipb = QI5_1 / VDR_Q5_1, step = VDR_Q5_1;
@@ -766,7 +792,9 @@ template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
 
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
-#ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
+#if defined(STRATA_Q6K_EXPERTS) && __has_include("strata/core/geometry_selected.hpp")
+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(10) X(11) X(19)
+#elif defined(STRATA_Q6K_EXPERTS)   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
 #define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145)
 #else
 #define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145)
@@ -775,7 +803,7 @@ template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
 #ifdef STRATA_Q6K_EXPERTS
 #if __has_include("strata/core/geometry_selected.hpp")
 // [claude 12-19] + Q4_K (12) and IQ3_S (21) downs: Qwen4 UD-IQ4_XS (IQ4_XS/Q4_K) and UD-IQ3_XXS (IQ3_XXS/IQ3_S) experts
-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(12) X(21)
+#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(12) X(21) X(10) X(11) X(16) X(17) X(18) X(22)
 #else
 #define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146)
 #endif
@@ -1217,6 +1245,65 @@ template<> struct Split<42> {   // Q2_0
     }
 };
 template<int TY> struct S27;
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-28] Q3_K and Q2_K: a lane takes one word of 2-bit codes = 4 values of each of 4 sub-blocks of 32 (llama.cpp's layout); `load` leaves
+// signed bytes and one integer scale a sub-block (Q2_K: and a minimum), the products are integers up to the block's scale
+template<> struct S27<11> {   // Q3_K
+    struct W { int v[QR3_K]; int8_t sc[QR3_K]; float d; };
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_q3_K* b = (const block_q3_K*) vbq + kbx;
+        const int half = iqs / 8, so = 8 * half + (iqs % 8) / 4;   // the scale of 16 values: sub-block 4 half + i, its first or second 16
+        const int vl = get_int_b2(b->qs, iqs), vh = get_int_b2(b->hmask, iqs % 8) >> (4 * half);
+        W r;
+#pragma unroll
+        for (int i = 0; i < QR3_K; ++i) {
+            const int k = ((vl >> (2 * i)) & 0x03030303) | (((vh >> i) & 0x01010101) << 2);   // 0..7, the value is k - 4
+            r.v[i] = ((k | (int) 0x80808080) - 0x04040404) ^ (int) 0x80808080;
+            const int isc = so + 2 * i;
+            const int lo = (b->scales[isc % 8] >> (4 * (isc / 8))) & 0xF, hi = (b->scales[8 + isc % 4] >> (2 * (isc / 4))) & 3;
+            r.sc[i] = (int8_t) ((lo | (hi << 4)) - 32);
+        }
+        r.d = __half2float(b->d);
+        return r;
+    }
+    __device__ static Prod apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const block_q8_1* b8 = bq8_1 + 4 * (iqs / 8);
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR3_K; ++i)
+            sumf = __fmaf_rn(__low2float(b8[i].ds), (float) __mul24(ggml_cuda_dp4a(r.v[i], get_int_b4(b8[i].qs, iqs % 8), 0), (int) r.sc[i]), sumf);
+        return Prod{r.d, sumf};
+    }
+};
+template<> struct S27<10> {   // Q2_K
+    struct W { int v; uint8_t sc[QR2_K]; half2 dm; };
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_q2_K* b = (const block_q2_K*) vbq + kbx;
+        const int so = 8 * (iqs / 8) + (iqs % 8) / 4;
+        W r;
+        r.v = get_int_b4(b->qs, iqs);
+#pragma unroll
+        for (int i = 0; i < QR2_K; ++i) r.sc[i] = b->scales[so + 2 * i];
+        r.dm = b->dm;
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const block_q8_1* b8 = bq8_1 + 4 * (iqs / 8);
+        float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR2_K; ++i) {
+            const int u = get_int_b4(b8[i].qs, iqs % 8);
+            const float d8 = __low2float(b8[i].ds);
+            sumf_d = __fmaf_rn(d8, (float) __mul24(ggml_cuda_dp4a((r.v >> (2 * i)) & 0x03030303, u, 0), (int) (r.sc[i] & 0xF)), sumf_d);
+            sumf_m = __fmaf_rn(d8, (float) __mul24(ggml_cuda_dp4a(0x01010101, u, 0), (int) (r.sc[i] >> 4)), sumf_m);
+        }
+        const float2 dmf = __half22float2(r.dm);
+        return __fmaf_rn(dmf.x, sumf_d, -(dmf.y * sumf_m));
+    }
+};
+__device__ __forceinline__ float Fmt<10>::dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return S27<10>::apply(S27<10>::load(v, kbx, iqs), y + 0, iqs); }
+__device__ __forceinline__ Prod Fmt<11>::dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return S27<11>::apply(S27<11>::load(v, kbx, iqs), y + 0, iqs); }
+#endif
 template<> struct S27<12> {   // Q4_K
     struct W { int v[2]; uint16_t aux[2]; half2 dm; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
@@ -2928,6 +3015,18 @@ __device__ void dq_iq1_m(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     grid32[0] &= 0x0f0f0f0f;
     for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
 }
+#if __has_include("strata/core/geometry_selected.hpp")
+template<typename dst_t>
+__device__ void dq_iq1_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_iq1_s* x = (const block_iq1_s*) vx + ibs;
+    const int il = tid / 8, ib = tid % 8, qh = x->qh[ib];
+    dst_t* y = yy + 32 * ib + 8 * il;
+    const float d = (float) x->d * (float) (2 * ((qh >> 12) & 7) + 1);
+    const float delta = (qh & 0x8000) ? -1.0f - IQ1S_DELTA : -1.0f + IQ1S_DELTA;
+    const uint32_t g = iq1s_grid_gpu[x->qs[4 * ib + il] | (((qh >> 3 * il) & 7) << 8)];
+    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * ((float) ((g >> (8 * (j % 4) + 4 * (j / 4))) & 0xF) + delta));
+}
+#endif
 template<typename dst_t>
 __device__ void dq_iq4_nl(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_iq4_nl* x = (const block_iq4_nl*) vx + ibs * (QK_K / QK4_NL);
@@ -2960,6 +3059,19 @@ __device__ void dq_q3_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
         const uint8_t* q = x->qs + 32 * n;
         const uint8_t* hm = x->hmask;
         for (int l = l0; l < l0 + 4; ++l) y[l] = cvt<dst_t>(dl * ((int8_t) ((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4)));
+    }
+}
+// [claude 12-28] Q2_K: dequantize_row_q2_K, eight values a thread as dq_q3_k
+template<typename dst_t>
+__device__ void dq_q2_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_q2_K* x = (const block_q2_K*) vx + ibs;
+    const float2 dm = __half22float2(x->dm);
+    for (int tt = tid; tt < 64; tt += 32) {   // tt: 4 values of one run of 16 (is), of sub-block j of half n
+        const int is = tt / 4, n = is / 8, j = (is % 8) / 2, l0 = 16 * (is % 2) + 4 * (tt % 4);
+        const float d = dm.x * (float) (x->scales[is] & 0xF), m = dm.y * (float) (x->scales[is] >> 4);
+        dst_t* y = yy + 128 * n + 32 * j;
+        const uint8_t* q = x->qs + 32 * n;
+        for (int l = l0; l < l0 + 4; ++l) y[l] = cvt<dst_t>(d * (float) ((q[l] >> (2 * j)) & 3) - m);
     }
 }
 template<typename dst_t>
@@ -3192,6 +3304,10 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 29: dq_iq1_m(vx, ibs, y, tid); break;
         case 23: dq_iq4_xs(vx, ibs, y, tid); break;
         case 11: dq_q3_k(vx, ibs, y, tid); break;
+#if __has_include("strata/core/geometry_selected.hpp")
+        case 10: dq_q2_k(vx, ibs, y, tid); break;
+        case 19: dq_iq1_s(vx, ibs, y, tid); break;
+#endif
         case 42: dq_q2_0(vx, ibs, y, tid); break;
         case 12: dq_q4_k(vx, ibs, y, tid); break;
         case 13: dq_q5_k(vx, ibs, y, tid); break;
@@ -3243,8 +3359,19 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
     }
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-28] one matrix into every other row of y (gate and up of two types)
+__global__ void dequant_every2_kernel(int ty, const void* __restrict__ m, int64_t per_row, __half* __restrict__ y) {
+    const int64_t i = blockIdx.x, r = i / per_row, c = i % per_row;
+    dq_dispatch<__half>(ty, m, i, y + (2 * r * per_row + c) * QK_K, threadIdx.x);
+}
+#endif
+
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (t == 10 || t == 19) return true;
+#endif
     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
 #ifdef STRATA_Q6K_EXPERTS
            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146;
@@ -4685,7 +4812,14 @@ Q4fCtr* q4f_slot(cudaStream_t s) {
     for (auto& e : map)
         if (e.first.first == dev && e.first.second == s) slot = e.second;
     if (slot < 0) {
-        if (dev < 0 || dev >= 64 || next[dev] >= Q4F_SLOTS) return nullptr;
+        if (dev < 0 || dev >= 64 || next[dev] >= Q4F_SLOTS) {
+#if __has_include("strata/core/geometry_selected.hpp")
+            static bool said = false;   // [claude 12-28] a slow path is never silent
+            if (!said) std::fprintf(stderr, "strata: more than %d GPU streams run experts on device %d: the further ones use the slower three-launch kernels\n", (int) Q4F_SLOTS, dev);
+            said = true;
+#endif
+            return nullptr;
+        }
         slot = next[dev]++;
         map.push_back({{dev, s}, slot});
     }
@@ -4818,6 +4952,9 @@ template<> struct Q4fIqGrid<29> {
     }
 };
 
+#if __has_include("strata/core/geometry_selected.hpp")
+template<> struct Q4fIqGrid<19> : Q4fIqGrid<29> {};   // IQ1_S: the same code book
+#endif
 template<int TY> struct Q4fIqFmt;
 template<> struct Q4fIqFmt<21> {   // IQ3_S
     struct Raw { q4fi_u2_t qs_v; uint32_t sg_v; uint8_t qh, sc_b; uint16_t d_bits; };
@@ -5084,6 +5221,73 @@ template<> struct Q4fIqFmt<29> {   // IQ1_M
     }
 };
 
+#if __has_include("strata/core/geometry_selected.hpp")
+template<> struct Q4fIqFmt<19> {   // IQ1_S
+    struct Raw { uint32_t qs_v; uint16_t qh_v, d_bits; };
+    struct W { int g[8]; float delta, dw; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_iq1_s* b = reinterpret_cast<const block_iq1_s*>(vbq) + kbx;
+        return Raw{*reinterpret_cast<const q4fi_u1a2*>(b->qs + sb * 4), b->qh[sb], *reinterpret_cast<const uint16_t*>(&b->d)};
+    }
+    __device__ static W decode(const Raw& raw, int, const uint32_t* __restrict__ s_grid) {
+        W w;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int grid = (int) s_grid[((raw.qs_v >> (8 * l)) & 0xFF) | (((raw.qh_v >> (3 * l)) & 7) << 8)];
+            w.g[2 * l + 0] = grid & 0x0F0F0F0F;
+            w.g[2 * l + 1] = (grid >> 4) & 0x0F0F0F0F;
+        }
+        w.delta = (raw.qh_v & 0x8000) ? -1.0f - IQ1S_DELTA : -1.0f + IQ1S_DELTA;
+        w.dw = __half2float(__ushort_as_half(raw.d_bits)) * (float) (((raw.qh_v >> 11) & 0x0E) + 1);
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
+        int sumi = 0, sumy = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi); sumy = ggml_cuda_dp4a(0x01010101, u[j], sumy); }
+        return (r.dw * d8) * ((float) sumi + r.delta * (float) sumy);
+    }
+};
+template<> struct Q4fIqFmt<12> {   // Q4_K, for the files that pair it with a code-book gate/up: one lane a 32-weight sub-block, as every type here
+    struct Raw { q4fi_u4_t lo, hi; uint32_t sc[3], dm; };
+    struct W { int g[8]; int sc, m; float d, dmin; };
+    __device__ static Raw fetch(const uint8_t* __restrict__ vbq, int kbx, int sb) {
+        const block_q4_K* b = reinterpret_cast<const block_q4_K*>(vbq) + kbx;
+        const uint8_t* q = b->qs + 32 * (sb >> 1);
+        Raw r;
+        r.lo = *reinterpret_cast<const q4fi_u4a4*>(q);
+        r.hi = *reinterpret_cast<const q4fi_u4a4*>(q + 16);
+        const uint32_t* sc = reinterpret_cast<const uint32_t*>(b->scales);
+        r.sc[0] = sc[0]; r.sc[1] = sc[1]; r.sc[2] = sc[2];
+        r.dm = *reinterpret_cast<const uint32_t*>(&b->dm);
+        return r;
+    }
+    __device__ static W decode(const Raw& raw, int sb, const uint32_t*) {
+        W w;
+        const int sh = 4 * (sb & 1);
+        w.g[0] = (int) ((raw.lo.x >> sh) & 0x0F0F0F0Fu); w.g[1] = (int) ((raw.lo.y >> sh) & 0x0F0F0F0Fu);
+        w.g[2] = (int) ((raw.lo.z >> sh) & 0x0F0F0F0Fu); w.g[3] = (int) ((raw.lo.w >> sh) & 0x0F0F0F0Fu);
+        w.g[4] = (int) ((raw.hi.x >> sh) & 0x0F0F0F0Fu); w.g[5] = (int) ((raw.hi.y >> sh) & 0x0F0F0F0Fu);
+        w.g[6] = (int) ((raw.hi.z >> sh) & 0x0F0F0F0Fu); w.g[7] = (int) ((raw.hi.w >> sh) & 0x0F0F0F0Fu);
+        const int b = 8 * (sb & 3);   // the 6-bit scale and min of a sub-block (ggml's get_scale_min_k4)
+        const int s0 = (int) (raw.sc[0] >> b) & 0xFF, s4 = (int) (raw.sc[1] >> b) & 0xFF, s8 = (int) (raw.sc[2] >> b) & 0xFF;
+        w.sc = sb < 4 ? (s0 & 63) : (s8 & 0xF) | ((s0 >> 6) << 4);
+        w.m  = sb < 4 ? (s4 & 63) : (s8 >> 4) | ((s4 >> 6) << 4);
+        w.d    = __half2float(__ushort_as_half((uint16_t) (raw.dm & 0xffffu)));
+        w.dmin = __half2float(__ushort_as_half((uint16_t) (raw.dm >> 16)));
+        return w;
+    }
+    __device__ static float apply_u(const W& r, const int (&u)[8], float d8) {
+#pragma clang fp contract(off)
+        int sumi = 0, sumy = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi); sumy = ggml_cuda_dp4a(0x01010101, u[j], sumy); }
+        return d8 * (r.d * (float) __mul24(sumi, r.sc) - r.dmin * (float) __mul24(sumy, r.m));
+    }
+};
+#endif
+
 template<int TG, int RG, int NC>
 __device__ __forceinline__ void q4fi_gu_acc(const typename Q4fIqFmt<TG>::W (&w)[RG], const block_q8_1* __restrict__ s_b,
                                             int kbx, int sb, float (&s)[RG][GRP_NC]) {
@@ -5324,6 +5528,9 @@ bool q4f_iq_launch_rg(int rg_mode, const NativeExpertLayout& L, int64_t cap_grou
     }
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "expert_any.cuh"
+#endif
 bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                  const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
@@ -5338,6 +5545,24 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
 #else
     constexpr bool kQ4fQ4kDown = false;
 #endif
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-28] STRATA_Q4F_ANY: the tile that takes any three types: 1 (default) where no tile is compiled for the pair, 2 for every pair, 0 never
+    static const int q4f_any = q4e_env("STRATA_Q4F_ANY", 1);
+    const bool any_ok = on && q4f && q4f_any && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0;
+    if (any_ok && (q4f_any == 2 || L.u_type != L.gu_type))
+        if (q4f_any_launch(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)) return true;
+    // [claude 12-28] one tile for all: the K types (and Q8_0) compiled from the formats of expert_any.cuh too, in place of q4f_kernel's own
+    // (STRATA_Q4F_ONE=0: that one; the sums' order differs in the last bits)
+    static const int q4f_one = q4e_env("STRATA_Q4F_ONE", 1);
+    if (any_ok && q4f_one) {
+        bool ok = false;
+#define Q4F_K(TG, TD) else if (L.gu_type == TG && L.d_type == TD) ok = q4f_iq_launch_rg<TG, TD>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        if (false) {} Q4F_K(12, 12) Q4F_K(12, 13) Q4F_K(12, 14) Q4F_K(13, 12) Q4F_K(13, 13) Q4F_K(13, 14) Q4F_K(23, 12) Q4F_K(23, 13) Q4F_K(23, 14) Q4F_K(8, 8) Q4F_K(14, 14)
+        Q4F_K(11, 11) Q4F_K(11, 12) Q4F_K(11, 13) Q4F_K(10, 10) Q4F_K(10, 11) Q4F_K(10, 12)
+#undef Q4F_K
+        if (ok) return true;
+    }
+#endif
     // IQ3/IQ2/IQ1_M/IQ4_XS-down persistent single-launch path (all 40/40 layers of Heretic-v2/v3 & 30/40 IQ3_S/IQ4_XS layers of AD3)
     if (on && q4f && q4f_iq3 && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0) {
         bool ok = false;
@@ -5350,6 +5575,12 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
         else if (L.gu_type == 16 && L.d_type == 22) ok = q4f_iq_launch_rg<16, 22>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
         else if (L.gu_type == 29 && L.d_type == 21) ok = q4f_iq_launch_rg<29, 21>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
         else if (L.gu_type == 21 && L.d_type == 23) ok = q4f_iq_launch_rg<21, 23>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+#if __has_include("strata/core/geometry_selected.hpp")
+        // [claude 12-28] the other pairs of the published files: the tile takes any gate/up with any down
+#define Q4F_K(TG, TD) else if (L.gu_type == TG && L.d_type == TD) ok = q4f_iq_launch_rg<TG, TD>(q4f_iq3_rg, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        Q4F_K(18, 23) Q4F_K(21, 12) Q4F_K(22, 18) Q4F_K(17, 22) Q4F_K(16, 17) Q4F_K(29, 16) Q4F_K(19, 16)
+#undef Q4F_K
+#endif
         if (ok) return true;
     }
     // decode / verify windows (cap = T x 8 <= 64): mostly one entry per group, where the one launch wins; prompt chunks
@@ -5375,6 +5606,24 @@ bool q4e_grouped(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s
                                  : q4f_launch<13, 14>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
         if (ok) return true;
     }
+#if __has_include("strata/core/geometry_selected.hpp")
+    // [claude 12-28] Q3_K / Q2_K files, and Q6_K gate/up: the same tiles, only the types' `load` and `apply` are new
+    if (on && q4f && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 14)) {
+        bool ok = false;
+#define Q4F_K(TG, TD) else if (L.gu_type == TG && L.d_type == TD) ok = q4f_launch<TG, TD>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks);
+        if (false) {} Q4F_K(11, 11) Q4F_K(11, 12) Q4F_K(11, 13) Q4F_K(10, 10) Q4F_K(10, 11) Q4F_K(10, 12) Q4F_K(14, 14)
+#undef Q4F_K
+        if (ok) return true;
+    }
+    if (any_ok && q4f_any_launch(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, q4f_blocks)) return true;
+    // [claude 12-28] a slow path is never silent: once a pair of types that fits the tile's shape has no tile of its own
+    if (on && q4f && cap_groups <= q4f_max && L.n_embd == 2048 && L.n_ff == 512) {
+        static std::atomic<uint64_t> said[64];   // a bit a down type, a word a gate/up type
+        const unsigned g = (unsigned) L.gu_type & 63u; const uint64_t bit = 1ull << ((unsigned) L.d_type & 63u);
+        if ((said[g].load(std::memory_order_relaxed) & bit) == 0 && (said[g].fetch_or(bit) & bit) == 0)
+            std::fprintf(stderr, "strata: experts of ggml types %d (gate, up) and %d (down) run on the slower three-launch kernels\n", L.gu_type, L.d_type);
+    }
+#endif
     if (!on || cap_groups < min_cap || L.n_embd != 2048 || L.n_ff != 512 || L.had_block > 0 || L.tail_off != 0) return false;
     const int rd = rd_env >= 0 ? rd_env : (L.d_type == 13 ? 8 : 4);   // bench (31 groups, 2 entries each): Q5_K 8, Q6_K 4
     if (!(L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 23) || !(L.d_type == 13 || L.d_type == 14)) return false;
@@ -5666,6 +5915,10 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
         case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
+        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
+#if __has_include("strata/core/geometry_selected.hpp")
+        case 19: return (size_t) (n / 256) * sizeof(block_iq1_s);
+#endif
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
         case 13: return (size_t) (n / 256) * sizeof(block_q5_K);
@@ -5739,8 +5992,19 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        const float* tail) {
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
-    if (n_embd % 256 != 0 || !is_iq(t)) { strata::kernels::launch_failed("iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); }
     const int64_t per_row = n_embd / 256;
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (t >> 16) {   // [claude 12-28] gate type | (up type + 1) << 16: each matrix by itself, rows 2 r and 2 r + 1
+        const int tt[2] = {t & 0xffff, (t >> 16) - 1};
+        for (int k = 0; k < 2; ++k) {
+            if (n_embd % 256 != 0 || !is_iq(tt[k])) { strata::kernels::launch_failed("iq_dequant_gu_f16: type %d / %lld\n", tt[k], (long long) n_embd); }
+            dequant_every2_kernel<<<(unsigned) (n_ff * per_row), 32, 0, (cudaStream_t) stream>>>(tt[k], k ? up : gate, per_row, (__half*) dst + (size_t) k * n_embd);
+        }
+        check("iq_dequant_gu_f16");
+        return;
+    }
+#endif
+    if (n_embd % 256 != 0 || !is_iq(t)) { strata::kernels::launch_failed("iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); }
     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
     check("iq_dequant_gu_f16");
@@ -5802,6 +6066,9 @@ const float* hadamard_device_signs(const float* host, int width) {
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+#if __has_include("strata/core/geometry_selected.hpp")
+    if (n_embd == 2048 && n_ff == 512 && q4f_any_type(gu_type) && q4f_any_type(d_type)) return true;   // [claude 12-28] expert_any.cuh
+#endif
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     // a type without row bytes would make every row (and the up/down offsets) 0: refused, not run wrong
     return qg > 0 && qd > 0 && iq_row_bytes(gu_type, n_embd) > 0 && iq_row_bytes(d_type, n_ff) > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
@@ -5818,6 +6085,9 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.d_row = iq_row_bytes(d_type, n_ff);
     L.up_off = (size_t) n_ff * L.gu_row;
     L.down_off = 2 * L.up_off;
+#if __has_include("strata/core/geometry_selected.hpp")
+    L.u_type = gu_type; L.u_row = L.gu_row;
+#endif
     L.bytes = L.down_off + (size_t) n_embd * L.d_row;
     // NVFP4: {s_gate, s_up, s_down, 0} after down (tools/iq_pack.py) whenever any projection is NVFP4; a mixed
     // expert's other projection has 1.0 there, so the kernels below multiply by it unconditionally
@@ -5828,6 +6098,21 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     return L;
 }
 
+#if __has_include("strata/core/geometry_selected.hpp")
+// [claude 12-28] gate and up of two types (expert_any.cuh): the blob is gate rows, up rows, down rows, each as the file has them
+bool native_expert_supported3(int g, int u, int d, int64_t n_embd, int64_t n_ff) noexcept {
+    if (g == u) return native_expert_supported(g, d, n_embd, n_ff);
+    return n_embd == 2048 && n_ff == 512 && q4f_any_type(g) && q4f_any_type(u) && q4f_any_type(d);
+}
+NativeExpertLayout native_expert_layout3(int g, int u, int d, int64_t n_embd, int64_t n_ff) {
+    NativeExpertLayout L = native_expert_layout(g, d, n_embd, n_ff);
+    if (g == u) return L;
+    L.u_type = u; L.u_row = iq_row_bytes(u, n_embd);
+    L.down_off = L.up_off + (size_t) n_ff * L.u_row;
+    L.bytes = L.down_off + (size_t) n_embd * L.d_row;
+    return L;
+}
+#endif
 size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
     const size_t f = (size_t) cap * (size_t) n_ff * sizeof(float);
     return 3 * ((f + 255) & ~(size_t) 255) + (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
@@ -6576,6 +6861,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         check("native_expert_grouped (q4e)");
         return;
     }
+    // the kernels below take one type for gate and up: never let them read the up rows as the gate's type
+    if (L.u_type >= 0 && L.u_type != L.gu_type) strata::kernels::launch_failed("native_expert_grouped: gate %d and up %d need the persistent tile (%lld groups, STRATA_Q4F / STRATA_Q4F_ANY)\n", L.gu_type, L.u_type, (long long) cap_groups);
 #endif
     // stream B: UD-Q4_K_XL's Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down (see S27 above)
     // MODEL-UPDATE: on by default on gfx12 (every output the old kernels' bits; R9700, UD-Q4_K_XL decode, 5 interleaved

@@ -127,6 +127,8 @@ public:
     /// whole rows - another row's or an earlier window's values.  Returns the count copied (0: failed).
     int64_t copy_fresh_logits(int t, float* host) const;
 #endif
+    /// [claude 12-29] row t's logits over the whole vocabulary, also when each card of the pair holds its part of the rows.
+    bool copy_whole_logits(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
@@ -500,6 +502,10 @@ public:
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-28] at READY, this card current: the missed experts' copy stream on a hardware queue apart from the windows' (false: still shared)
+    bool settle_copy();
+#endif
     /// Called before every window this verifier launches (run, the batch and pipelined launches): the device's
     /// residency table catches up with the host's (the adaptive tier's evictions while its copies are in flight).
     /// It gets this verifier's stream; false (with the message in `err`) fails the launch.
@@ -698,7 +704,6 @@ private:
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
-    unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
     /// #12: the window graph's launcher (launch_window): inline, or on its persistent worker when the launch may block
     /// (HIP, a graph that may not fit the hardware queue).  While a threaded launch is pending the stream cs_ is
@@ -782,6 +787,11 @@ private:
     double prof_t_sum_[strata::kernels::kVerifyMaxT + 1][2][kProfPer] = {};   // the same per window size T (1..8), for profile_by_t_report
     int64_t prof_t_win_[strata::kernels::kVerifyMaxT + 1] = {};
     bool rs_on_ = false;                      // STRATA_ROUTE_STATS
+#if __has_include("strata/core/geometry_selected.hpp")
+    static constexpr int kRouteLogMost = 65536;
+    uint32_t* rl_log_ = nullptr;              // STRATA_ROUTE_LOG=FILE (with STRATA_ROUTE_STATS=1): [n_layers][windows][8 words] in pinned host RAM
+    int* rl_n_ = nullptr;                     // [n_layers] windows logged
+#endif
     unsigned long long* rs_dev_ = nullptr;    // [9 T][n_layers][8 rows]: experts of row r that no earlier row of the window routed to
     int64_t rs_win_[strata::kernels::kVerifyMaxT + 1] = {};
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -813,6 +823,13 @@ private:
     uint32_t* usage_d_ = nullptr;
 public:
     const uint32_t* usage_counts() const { return usage_d_; }
+    /// [claude 12-27] a tensor-parallel pair: this card counts too (one card is enough, both plan the same routing).  Before the first window
+    void set_usage_tp(bool on) { usage_tp_ = on; }
+    bool usage_tp_ = false;
+    /// [claude 12-27] an expert out of this card's cache is copied into VRAM beside the resident ones' work and computed after them, instead of
+    /// being read in place over PCIe (the same bits; two launches more a layer).  Before the first window
+    void set_cold_copy(bool on) { cold_copy_ = on && virt_ && staging_ != nullptr; }
+    bool cold_copy_ = false;
 private:
 #endif
     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches

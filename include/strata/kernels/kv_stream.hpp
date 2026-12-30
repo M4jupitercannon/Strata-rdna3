@@ -44,6 +44,10 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-27] this card's head of an image that holds `head_step` heads a page (KvHostImage, layer.hpp): the pointers above are at its first page
+    int32_t head_step = 1;
+#endif
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
 
@@ -79,6 +83,12 @@ struct KvStreamMap {
     int32_t* miss_slot = nullptr;   ///< (n_slots,)
     int64_t n_blocks = 0;
     int64_t n_slots = 0;
+#if __has_include("strata/core/geometry_selected.hpp")
+    /// [claude 12-27] slots that are pages of the shared pool: slot s = page runs[s / unit] * unit + s % unit.  page_table, slot_block, slot_stamp, slot_ref and
+    /// miss_slot then name / are indexed by the pool's pages (a page has one owner, so all seats share those arrays).  null: slot = page
+    const int32_t* runs = nullptr;
+    int64_t unit = 0;
+#endif
 };
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
@@ -87,6 +97,11 @@ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots
 
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
+#if __has_include("strata/core/geometry_selected.hpp")
+/// [claude 12-27] Pages [run * unit, + unit) of the `n` runs change owner (device array `runs`; quiet card): `loses` first, by the map that had them - its table no
+/// longer names their blocks; then all three page arrays say "nobody's".  A page that kept its last owner's block number would unmap that block for the next one.
+void kv_stream_runs_off(const KvStreamMap& m, const int32_t* runs, int n, bool loses, void* stream);
+#endif
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
